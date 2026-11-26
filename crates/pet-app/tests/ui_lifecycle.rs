@@ -587,16 +587,20 @@ fn right_click_model_paints_menu_in_the_real_two_process_runtime() {
             std::fs::hard_link(source.join("models").join(name), target).unwrap();
         }
     }
-    std::fs::hard_link(
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let pet = bin.join("bandori-pet.exe");
+    std::fs::copy(source.join("bandori-pet.exe"), &pet).unwrap();
+    std::fs::copy(
         std::env::var_os("BANDORI_UI_TEST_EXE")
             .map(PathBuf::from)
             .unwrap_or_else(|| source.join("bandori-ui.exe")),
-        root.path().join("bandori-ui.exe"),
+        bin.join("bandori-ui.exe"),
     )
     .unwrap();
     pet_config::save_config(&root.path().join("config.json"), &config).unwrap();
     let mut child = PetChild(
-        Command::new(source.join("bandori-pet.exe"))
+        Command::new(pet)
             .env("BANDORI_PET_ROOT", root.path())
             .env("BANDORI_PET_EXIT_AFTER_SECS", "15")
             .env("RUST_LOG", "warn,pet_app::app=info")

@@ -7,7 +7,6 @@ license.workspace = true
 description = "Render orchestration: mask pass + main pass, clipping lifetime, quality scaling."
 
 [dependencies]
-pet-config.workspace = true
 neocari.workspace = true
 wgpu.workspace = true
 winit.workspace = true

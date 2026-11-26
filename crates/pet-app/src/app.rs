@@ -140,7 +140,7 @@ impl PetApp {
             "catalog ready"
         );
         if catalog.is_empty() {
-            warn!(
+            info!(
                 models = %paths.models().display(),
                 "no models found; use the settings window to download models"
             );
@@ -203,7 +203,6 @@ impl PetApp {
             return;
         }
         if !self.ensure_role_entries() {
-            warn!("no model available to display");
             self.open_settings(SettingsPage::Model);
             return;
         }

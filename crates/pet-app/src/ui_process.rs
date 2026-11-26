@@ -6,12 +6,15 @@ use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
+const RESTART_DELAY: Duration = Duration::from_secs(3);
+const MAX_RESTARTS: u32 = 3;
+
 /// Keeps the settings process alive, restarting it at most once every 3 s.
 pub struct UiSupervisor {
     executable: PathBuf,
     pipe: String,
     child: Option<Child>,
-    last_restart: Option<Instant>,
+    last_start_attempt: Option<Instant>,
     restarts: u32,
     /// Set when the executable is missing so we only complain once.
     warned_missing: bool,
@@ -26,7 +29,7 @@ impl UiSupervisor {
             executable,
             pipe,
             child: None,
-            last_restart: None,
+            last_start_attempt: None,
             restarts: 0,
             warned_missing: false,
             connected: false,
@@ -85,32 +88,30 @@ impl UiSupervisor {
             Ok(child) => {
                 info!(pid = child.id(), "settings process started");
                 self.child = Some(child);
-                self.last_restart = Some(Instant::now());
+                self.last_start_attempt = Some(Instant::now());
             }
             Err(error) => warn!(%error, "failed to start settings process"),
         }
     }
 
-    /// Restarts the child at most once per 3 s, and only after it was running.
+    /// Restarts a previously launched child after the cooldown and IPC disconnect.
     pub fn tick(&mut self) {
-        let was_running = self.child.is_some();
-        if self.is_running() {
+        if self.is_running() || self.connected {
             return;
         }
-        if !was_running {
-            return;
-        }
-        let Some(last) = self.last_restart else {
+        let Some(last) = self.last_start_attempt else {
             return;
         };
-        if last.elapsed() < Duration::from_secs(3) {
+        if last.elapsed() < RESTART_DELAY {
             return;
         }
-        if self.restarts >= 3 {
+        if self.restarts >= MAX_RESTARTS {
+            self.last_start_attempt = None;
             warn!("settings process crashed repeatedly; not restarting again");
             return;
         }
         self.restarts += 1;
+        self.last_start_attempt = Some(Instant::now());
         info!(attempt = self.restarts, "restarting settings process");
         self.ensure_running();
     }
@@ -118,6 +119,7 @@ impl UiSupervisor {
     /// Reaps the child after IPC Quit, terminating it if it fails to exit promptly.
     pub fn shutdown(&mut self) {
         self.connected = false;
+        self.last_start_attempt = None;
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -140,5 +142,30 @@ impl UiSupervisor {
         } else if let Err(error) = child.wait() {
             warn!(%error, "failed to reap settings process");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaped_child_can_restart_after_cooldown_and_disconnect() {
+        let root = tempfile::tempdir().unwrap();
+        let mut supervisor = UiSupervisor::new(root.path().join("missing-ui"), String::new());
+        supervisor.last_start_attempt = Some(Instant::now());
+        supervisor.tick();
+        assert_eq!(supervisor.restarts, 0);
+
+        supervisor.last_start_attempt = Some(Instant::now() - RESTART_DELAY);
+        supervisor.note_connected();
+        supervisor.tick();
+        assert_eq!(supervisor.restarts, 0);
+
+        supervisor.note_disconnected();
+        supervisor.tick();
+        assert_eq!(supervisor.restarts, 1);
+        supervisor.tick();
+        assert_eq!(supervisor.restarts, 1);
     }
 }

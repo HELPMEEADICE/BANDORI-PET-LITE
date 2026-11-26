@@ -37,15 +37,23 @@ impl Paths {
                 std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
             );
         }
-        let root = std::env::var_os(ROOT_ENV)
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| exe.parent().map(Path::to_path_buf))
-            })
+        Self::portable_layout(
+            std::env::current_exe().ok().as_deref(),
+            std::env::var_os(ROOT_ENV).map(PathBuf::from),
+        )
+    }
+
+    fn portable_layout(exe: Option<&Path>, data_root: Option<PathBuf>) -> Self {
+        let executable_dir = exe.and_then(Path::parent);
+        let root = data_root
+            .or_else(|| executable_dir.map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
-        Self::with_root(root)
+        let mut paths = Self::with_root(root);
+        if let Some(dir) = executable_dir {
+            paths.executable_dir = dir.to_path_buf();
+            paths.bundled_assets = Some(dir.join("assets"));
+        }
+        paths
     }
 
     /// Builds the layout on top of an explicit root directory.
@@ -237,6 +245,17 @@ mod tests {
         assert_eq!(paths.models(), PathBuf::from("C:/app/models"));
         assert!(paths.model_index().ends_with(".bandori_model_index.json"));
         assert!(paths.cache().ends_with("BandoriPetLite/cache"));
+    }
+
+    #[test]
+    fn portable_root_override_keeps_both_executables_in_the_installation() {
+        let exe = Path::new("C:/app/bandori-pet.exe");
+        let paths = Paths::portable_layout(Some(exe), Some(PathBuf::from("C:/data")));
+        assert_eq!(paths.config(), Path::new("C:/data/config.json"));
+        assert_eq!(paths.models(), Path::new("C:/data/models"));
+        assert_eq!(paths.ui_executable().parent(), exe.parent());
+        assert_eq!(paths.pet_executable().parent(), exe.parent());
+        assert_eq!(paths.bundled_assets, Some(PathBuf::from("C:/app/assets")));
     }
 
     #[test]

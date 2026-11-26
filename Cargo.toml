@@ -26,8 +26,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-only"
-authors = ["BANDORI-PET-LITE contributors"]
-repository = "https://github.com/HELPMEEADICE/Neocari"
 
 [workspace.dependencies]
 pet-i18n = { path = "crates/pet-i18n" }

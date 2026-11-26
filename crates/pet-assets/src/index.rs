@@ -1,9 +1,9 @@
 //! One-shot model index: scan `models/*.zst`, cache the result, invalidate by
 //! `size` + `mtime` (spec §4.2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -11,7 +11,10 @@ use pet_config::ModelFormat;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::virtual_path::normalize_member;
 use crate::{ARCHIVE_EXTENSION, ARCHIVE_INDEX_MEMBER, MODEL_INDEX_FILE};
+
+const INDEX_VERSION: u32 = 2;
 
 /// Costumes discovered inside one archive.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +60,7 @@ pub struct ModelIndex {
 impl Default for ModelIndex {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: INDEX_VERSION,
             archives: BTreeMap::new(),
         }
     }
@@ -149,7 +152,12 @@ pub enum ModelIndexError {
 /// Scans every `*.zst` under `models_dir`, reusing cached entries.
 pub fn load_or_scan(models_dir: &Path) -> ModelIndex {
     let cache_path = models_dir.join(MODEL_INDEX_FILE);
-    let mut cached = read_cached_index(&cache_path);
+    let previous = read_cached_index(&cache_path);
+    let mut cached = if previous.version == INDEX_VERSION {
+        previous.clone()
+    } else {
+        ModelIndex::default()
+    };
     let root = models_dir.parent().unwrap_or(models_dir);
 
     let mut archives_on_disk = BTreeSet::new();
@@ -204,17 +212,17 @@ pub fn load_or_scan(models_dir: &Path) -> ModelIndex {
                 }
             }
         }
+        Err(error) if error.kind() == ErrorKind::NotFound => return ModelIndex::default(),
         Err(error) => {
             warn!(dir = %models_dir.display(), %error, "models directory unreadable");
+            return ModelIndex::default();
         }
     }
 
     cached
         .archives
         .retain(|key, _| archives_on_disk.contains(key));
-    cached.version = 1;
-
-    if cached != read_cached_index(&cache_path) {
+    if cached != previous {
         if let Err(error) = write_index(&cache_path, &cached) {
             warn!(path = %cache_path.display(), %error, "failed to write model index cache");
         }
@@ -239,9 +247,13 @@ fn read_cached_index(path: &Path) -> ModelIndex {
 
 fn write_index(path: &Path, index: &ModelIndex) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(index).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(tmp, path)
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let mut tmp = tempfile::NamedTempFile::new_in(dir.unwrap_or(Path::new(".")))?;
+    tmp.write_all(&bytes)?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 /// Cache key for an archive: its path relative to the installation root with
@@ -280,17 +292,15 @@ pub fn scan_archive(archive: &Path) -> Result<ArchiveScan, ModelIndexError> {
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let members = list_members(archive)?;
-    let mut costumes: BTreeMap<String, ModelFormat> = BTreeMap::new();
-    for member in &members {
-        let mut parts = member.split('/');
-        let Some(directory) = parts.next() else {
+    let mut costumes: BTreeMap<String, (String, ModelFormat)> = BTreeMap::new();
+    for member in list_members(archive)? {
+        let Ok(member) = normalize_member(&member) else {
             continue;
         };
-        let Some(file) = parts.next() else {
+        let Some((directory, file)) = member.split_once('/') else {
             continue;
         };
-        if parts.next().is_some() || directory.is_empty() {
+        if file.contains('/') {
             continue;
         }
         let lower = file.to_ascii_lowercase();
@@ -301,14 +311,17 @@ pub fn scan_archive(archive: &Path) -> Result<ArchiveScan, ModelIndexError> {
         } else {
             continue;
         };
-        costumes
-            .entry(directory.to_owned())
-            .and_modify(|existing| {
-                if format == ModelFormat::Moc3 {
-                    *existing = ModelFormat::Moc3;
-                }
-            })
-            .or_insert(format);
+        match costumes.entry(directory.to_owned()) {
+            Entry::Vacant(entry) => {
+                entry.insert((member, format));
+            }
+            Entry::Occupied(mut entry)
+                if entry.get().1 == ModelFormat::Moc && format == ModelFormat::Moc3 =>
+            {
+                entry.insert((member, format));
+            }
+            Entry::Occupied(_) => {}
+        }
     }
 
     if costumes.is_empty() {
@@ -319,25 +332,10 @@ pub fn scan_archive(archive: &Path) -> Result<ArchiveScan, ModelIndexError> {
 
     let costumes = costumes
         .into_iter()
-        .map(|(id, format)| {
-            let model_file = if format == ModelFormat::Moc3 {
-                // Prefer the member we actually saw.
-                members
-                    .iter()
-                    .find(|member| {
-                        member.starts_with(&format!("{id}/"))
-                            && member.to_ascii_lowercase().ends_with(".model3.json")
-                    })
-                    .and_then(|member| member.split_once('/').map(|(_, file)| file.to_owned()))
-                    .unwrap_or_else(|| "model.json".to_owned())
-            } else {
-                "model.json".to_owned()
-            };
-            CostumeEntry {
-                id: id.clone(),
-                path: format!("models/{file_prefix}::{id}/{model_file}"),
-                format,
-            }
+        .map(|(id, (member, format))| CostumeEntry {
+            id,
+            path: format!("models/{file_prefix}::{member}"),
+            format,
         })
         .collect();
 
@@ -458,8 +456,10 @@ mod tests {
             dir.path(),
             "kasumi",
             &[
-                ("live_default/model.json", "{}"),
+                ("live_default/MODEL.JSON", "{}"),
                 ("live_default/data/model.moc", "x"),
+                ("casual/extras/nested.model3.json", "{}"),
+                ("casual/model.json", "{}"),
                 ("casual/adv_live2d_kasumi_casual.model3.json", "{}"),
             ],
             None,
@@ -473,7 +473,7 @@ mod tests {
             .find(|c| c.id == "live_default")
             .unwrap();
         assert_eq!(live.format, ModelFormat::Moc);
-        assert_eq!(live.path, "models/kasumi.zst::live_default/model.json");
+        assert_eq!(live.path, "models/kasumi.zst::live_default/MODEL.JSON");
         let casual = scan.costumes.iter().find(|c| c.id == "casual").unwrap();
         assert_eq!(casual.format, ModelFormat::Moc3);
         assert_eq!(
@@ -532,5 +532,30 @@ mod tests {
         assert_eq!(first, cache);
         let second = load_or_scan(&models);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn rescans_older_indexes_even_when_archive_has_not_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        fs::create_dir_all(&models).unwrap();
+        write_archive(&models, "kasumi", &[("casual/MODEL.JSON", "{}")], None);
+        let index = load_or_scan(&models);
+        let mut old_index = index.clone();
+        old_index.version = 1;
+        old_index
+            .archives
+            .get_mut("models/kasumi.zst")
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap()
+            .costumes[0]
+            .path = "models/kasumi.zst::casual/model.json".into();
+        let cache_path = models.join(MODEL_INDEX_FILE);
+        write_index(&cache_path, &old_index).unwrap();
+
+        assert_eq!(load_or_scan(&models), index);
+        assert_eq!(read_cached_index(&cache_path), index);
     }
 }
