@@ -78,6 +78,13 @@ struct Stamp {
     costume: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PortraitStamp {
+    archive: (u64, u128),
+    character: String,
+    candidate: Option<usize>,
+}
+
 impl ModelCache {
     /// Creates a cache rooted at `cache_root`, resolving archives under `models_root`.
     pub fn new(cache_root: impl Into<PathBuf>, models_root: impl Into<PathBuf>) -> Self {
@@ -155,7 +162,7 @@ impl ModelCache {
             archive_mtime_ns: mtime_ns,
             costume: costume.to_owned(),
         };
-        let current = read_stamp(&stamp_path);
+        let current = read_json::<Stamp>(&stamp_path);
         let needs_extract = current.as_ref() != Some(&expected) || !target_dir.is_dir();
 
         if needs_extract {
@@ -231,7 +238,7 @@ impl ModelCache {
             archive_mtime_ns: mtime_ns,
             costume: model_path.member.clone(),
         };
-        if target.exists() && read_stamp(&stamp_path).as_ref() == Some(&expected) {
+        if target.exists() && read_json::<Stamp>(&stamp_path).as_ref() == Some(&expected) {
             return Ok(target);
         }
         self.extract_prefix(&archive, &model_path.member, &self.cache_root.join(&stem))?;
@@ -245,6 +252,100 @@ impl ModelCache {
         Ok(target)
     }
 
+    /// Finds a character portrait in one archive pass, caching both hits and
+    /// misses until the archive size or modification time changes.
+    pub fn extract_portrait(
+        &self,
+        archive: &Path,
+        character: &str,
+    ) -> Result<Option<PathBuf>, CacheError> {
+        let archive = self.models_root.join(archive);
+        let name = archive
+            .file_name()
+            .ok_or_else(|| CacheError::Path(archive.display().to_string()))?;
+        let directory = self.cache_root.join(name);
+        let stamp_path = directory.join(".portrait.json");
+        let stamp = archive_stamp(&archive)?;
+        let character =
+            normalize_member(character).map_err(|error| CacheError::Path(error.to_string()))?;
+        let candidates = [
+            "character.png".to_owned(),
+            format!("{character}/character.png"),
+            "character.jpg".to_owned(),
+            format!("{character}/character.jpg"),
+            "character.webp".to_owned(),
+            format!("{character}/character.webp"),
+        ];
+        if let Some(cached) = read_json::<PortraitStamp>(&stamp_path) {
+            if cached.archive == stamp && cached.character == character {
+                match cached.candidate {
+                    None => return Ok(None),
+                    Some(index) => {
+                        if let Some(path) = candidates
+                            .get(index)
+                            .map(|name| directory.join(name))
+                            .filter(|path| path.is_file())
+                        {
+                            return Ok(Some(path));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut tar = open_archive(&archive)?;
+        let mut best = None;
+        let entries = tar
+            .entries()
+            .map_err(|error| CacheError::Tar(error.to_string()))?;
+        for entry in entries {
+            let mut entry = entry.map_err(|error| CacheError::Tar(error.to_string()))?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .map_err(|error| CacheError::Tar(error.to_string()))?;
+            let raw = path.to_string_lossy();
+            if !matches!(
+                raw.rsplit(['/', '\\']).next(),
+                Some("character.png" | "character.jpg" | "character.webp")
+            ) {
+                continue;
+            }
+            let Ok(member) = normalize_member(&raw) else {
+                continue;
+            };
+            let Some(rank) = candidates.iter().position(|candidate| candidate == &member) else {
+                continue;
+            };
+            // Duplicate member paths have tar extraction semantics: the last
+            // regular file wins. Keep decoding after the first top-ranked hit.
+            if best.as_ref().is_some_and(|(index, _, _)| *index < rank) {
+                continue;
+            }
+            let target = directory.join(&candidates[rank]);
+            let file = copy_to_temp(&mut entry, &target)?;
+            best = Some((rank, target, file));
+        }
+        let candidate = best.as_ref().map(|(index, _, _)| *index);
+        let path = if let Some((_, target, file)) = best {
+            persist_member(file, &target)?;
+            Some(target)
+        } else {
+            None
+        };
+        write_json(
+            &stamp_path,
+            &PortraitStamp {
+                archive: stamp,
+                character,
+                candidate,
+            },
+        )?;
+        Ok(path)
+    }
+
     /// Extracts every member whose path equals or starts with `prefix`.
     fn extract_prefix(
         &self,
@@ -254,11 +355,7 @@ impl ModelCache {
     ) -> Result<(), CacheError> {
         let prefix =
             normalize_member(prefix).map_err(|error| CacheError::Path(error.to_string()))?;
-        let file = fs::File::open(archive_path)
-            .map_err(|error| CacheError::Io(format!("{}: {error}", archive_path.display())))?;
-        let decoder = zstd::stream::read::Decoder::new(file)
-            .map_err(|error| CacheError::Zstd(error.to_string()))?;
-        let mut tar = tar::Archive::new(decoder);
+        let mut tar = open_archive(archive_path)?;
         let entries = tar
             .entries()
             .map_err(|error| CacheError::Tar(error.to_string()))?;
@@ -295,20 +392,8 @@ impl ModelCache {
             }
             // Stream large atlases and model binaries with bounded memory. Only
             // publish a complete member, including when replacing a cached file.
-            let parent = destination_path.parent().expect("member has a filename");
-            fs::create_dir_all(parent)
-                .map_err(|error| CacheError::Io(format!("{}: {error}", parent.display())))?;
-            let mut file = tempfile::NamedTempFile::new_in(parent)
-                .map_err(|error| CacheError::Io(format!("{}: {error}", parent.display())))?;
-            let written = io::copy(&mut entry, file.as_file_mut()).map_err(|error| {
-                CacheError::Io(format!("{}: {error}", destination_path.display()))
-            })?;
-            if written != entry.size() {
-                return Err(CacheError::Tar(format!("truncated member {raw_path}")));
-            }
-            file.persist(&destination_path).map_err(|error| {
-                CacheError::Io(format!("{}: {error}", destination_path.display()))
-            })?;
+            let file = copy_to_temp(&mut entry, &destination_path)?;
+            persist_member(file, &destination_path)?;
             extracted += 1;
         }
 
@@ -418,7 +503,41 @@ fn archive_stamp(archive: &Path) -> Result<(u64, u128), CacheError> {
     Ok((metadata.len(), mtime))
 }
 
-fn read_stamp(path: &Path) -> Option<Stamp> {
+fn open_archive(path: &Path) -> Result<tar::Archive<impl Read>, CacheError> {
+    let file = fs::File::open(path)
+        .map_err(|error| CacheError::Io(format!("{}: {error}", path.display())))?;
+    let decoder = zstd::stream::read::Decoder::new(file)
+        .map_err(|error| CacheError::Zstd(error.to_string()))?;
+    Ok(tar::Archive::new(decoder))
+}
+
+fn copy_to_temp(
+    entry: &mut tar::Entry<'_, impl Read>,
+    target: &Path,
+) -> Result<tempfile::NamedTempFile, CacheError> {
+    let parent = target.parent().expect("member has a filename");
+    fs::create_dir_all(parent)
+        .map_err(|error| CacheError::Io(format!("{}: {error}", parent.display())))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| CacheError::Io(format!("{}: {error}", parent.display())))?;
+    let written = io::copy(entry, file.as_file_mut())
+        .map_err(|error| CacheError::Io(format!("{}: {error}", target.display())))?;
+    if written != entry.size() {
+        return Err(CacheError::Tar(format!(
+            "truncated member {}",
+            target.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn persist_member(file: tempfile::NamedTempFile, target: &Path) -> Result<(), CacheError> {
+    file.persist(target)
+        .map_err(|error| CacheError::Io(format!("{}: {error}", target.display())))?;
+    Ok(())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -505,6 +624,62 @@ mod tests {
         }
         builder.into_inner().unwrap().finish().unwrap();
         archive_path
+    }
+
+    #[test]
+    fn portrait_preference_survives_tar_order_and_invalidates_cached_hits_and_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        fs::create_dir(&models).unwrap();
+        let cache = ModelCache::new(dir.path().join("portraits"), &models);
+        let archive = build_archive(
+            &models,
+            "kasumi",
+            &[
+                ("kasumi/character.webp", "nested webp"),
+                ("character.jpg", "root jpg"),
+                ("kasumi/character.png", "nested png"),
+                ("character.png", "first root png"),
+                ("character.png", "last root png"),
+            ],
+        );
+        let lookup = || cache.extract_portrait(&archive, "kasumi").unwrap();
+        let picture = lookup().unwrap();
+        assert_eq!(fs::read(&picture).unwrap(), b"last root png");
+        assert_eq!(lookup().unwrap(), picture);
+        fs::remove_file(&picture).unwrap();
+        assert_eq!(fs::read(lookup().unwrap()).unwrap(), b"last root png");
+
+        build_archive(
+            &models,
+            "kasumi",
+            &[
+                ("character.jpg", "jpg"),
+                ("kasumi/character.png", "preferred nested png"),
+            ],
+        );
+        assert_eq!(
+            fs::read(lookup().unwrap()).unwrap(),
+            b"preferred nested png"
+        );
+
+        build_archive(
+            &models,
+            "kasumi",
+            &[("other/character.png", "other character")],
+        );
+        assert_eq!(lookup(), None);
+        assert_eq!(lookup(), None);
+        build_archive(
+            &models,
+            "kasumi",
+            &[("character.webp", "new portrait after a miss")],
+        );
+        assert_eq!(
+            fs::read(lookup().unwrap()).unwrap(),
+            b"new portrait after a miss"
+        );
+        assert!(cache.extract_portrait(&archive, "../outside").is_err());
     }
 
     #[test]

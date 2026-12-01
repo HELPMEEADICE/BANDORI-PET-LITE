@@ -106,10 +106,9 @@ pub fn run(pipe: &str, paths: &Paths) -> Result<(), UiError> {
     // ── Character / costume lists ────────────────────────────────────────────
     let picker = picker::Picker::new(Rc::clone(&catalog), paths, Rc::clone(&send))?;
     picker.wire(&window);
-    picker.refresh(&window);
     let downloads = downloads::Downloads::new(
         paths,
-        &index,
+        index,
         Rc::clone(&catalog),
         Rc::clone(&picker),
         Rc::clone(&send),
@@ -468,13 +467,13 @@ pub fn run(pipe: &str, paths: &Paths) -> Result<(), UiError> {
                 }
             }
         }
-        let current_character = pump_shared
-            .config
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|config| config.character.clone()))
-            .unwrap_or_default();
-        pump_picker.poll(&window, &current_character);
+        pump_picker.poll(&window, |character| {
+            pump_shared.config.lock().ok().is_some_and(|guard| {
+                guard
+                    .as_ref()
+                    .is_some_and(|config| config.character == character)
+            })
+        });
         downloads.poll(&window);
         // The settings window requests a snapshot on open.
         if !pump_shared.connected.load(Ordering::Relaxed) {
@@ -823,8 +822,6 @@ fn apply_config_to_window(
 
     let motion_options = build_options(lang, &model.motions);
     let expression_options = build_options(lang, &model.expressions);
-    window.set_motion_options(ModelRc::new(VecModel::from(motion_options.clone())));
-    window.set_expression_options(ModelRc::new(VecModel::from(expression_options.clone())));
     window.set_preset_index(
         [
             "auto",
@@ -857,6 +854,8 @@ fn apply_config_to_window(
         })
         .collect();
     window.set_regions(ModelRc::new(VecModel::from(regions)));
+    window.set_motion_options(ModelRc::new(VecModel::from(motion_options)));
+    window.set_expression_options(ModelRc::new(VecModel::from(expression_options)));
 
     window.set_about_lines(ModelRc::new(VecModel::from(
         pet_config::about_lines(paths, config, lang)
