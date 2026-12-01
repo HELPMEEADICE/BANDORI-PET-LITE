@@ -117,10 +117,32 @@ pub(crate) fn rasterize(text: &str, scale: u32) -> Option<TextStrip> {
     let pad_y = 2 * scale;
     let width = pad_x * 2 + glyphs.len() as u32 * advance - scale;
     let height = pad_y * 2 + GLYPH_HEIGHT * scale;
-    let radius = 3.0 * scale as f32;
+    let radius = 3 * scale;
 
-    // Ink mask first: a glyph pixel covers a `scale`×`scale` block.
-    let mut ink = vec![0.0f32; (width * height) as usize];
+    let mut pixels = vec![premultiplied_colour(PLATE_ALPHA, 0.0); (width * height) as usize];
+    // Only the four corners have fractional plate coverage. Mirror their
+    // pixel-centre samples into the otherwise solid plate.
+    for y in 0..radius {
+        for x in 0..radius {
+            let coverage = rounded_rect_coverage(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                width as f32,
+                height as f32,
+                radius as f32,
+            );
+            let colour = premultiplied_colour(coverage * PLATE_ALPHA, 0.0);
+            for row in [y, height - 1 - y] {
+                for col in [x, width - 1 - x] {
+                    pixels[(row * width + col) as usize] = colour;
+                }
+            }
+        }
+    }
+
+    // Glyphs lie inside the solid plate (horizontal padding equals the
+    // corner radius), so their premultiplied colour is constant.
+    let ink = premultiplied_colour(PLATE_ALPHA, TEXT_ALPHA);
     for (index, rows) in glyphs.iter().enumerate() {
         let origin_x = pad_x + index as u32 * advance;
         for (row, bits) in rows.iter().enumerate() {
@@ -130,47 +152,30 @@ pub(crate) fn rasterize(text: &str, scale: u32) -> Option<TextStrip> {
                 }
                 for dy in 0..scale {
                     let y = pad_y + row as u32 * scale + dy;
-                    for dx in 0..scale {
-                        let x = origin_x + column * scale + dx;
-                        ink[(y * width + x) as usize] = 1.0;
-                    }
+                    let start = (y * width + origin_x + column * scale) as usize;
+                    pixels[start..start + scale as usize].fill(ink);
                 }
             }
-        }
-    }
-
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    for (y, row) in pixels.chunks_exact_mut((width * 4) as usize).enumerate() {
-        let row_ink = &ink[y * width as usize..(y + 1) * width as usize];
-        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-            let coverage = rounded_rect_coverage(
-                x as f32 + 0.5,
-                y as f32 + 0.5,
-                width as f32,
-                height as f32,
-                radius,
-            );
-            let plate = coverage * PLATE_ALPHA;
-            let glyph_alpha = row_ink[x] * TEXT_ALPHA;
-            // Text over plate, premultiplied.
-            let alpha = glyph_alpha + plate * (1.0 - glyph_alpha);
-            if alpha <= 0.0 {
-                continue;
-            }
-            for (channel, value) in pixel[..3].iter_mut().enumerate() {
-                let colour = TEXT_RGB[channel] * glyph_alpha
-                    + PLATE_RGB[channel] * plate * (1.0 - glyph_alpha);
-                *value = (colour.clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-            pixel[3] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
 
     Some(TextStrip {
         width,
         height,
-        pixels,
+        pixels: pixels.into_flattened(),
     })
+}
+
+fn premultiplied_colour(plate: f32, glyph_alpha: f32) -> [u8; 4] {
+    let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let colour =
+        |i: usize| byte(TEXT_RGB[i] * glyph_alpha + PLATE_RGB[i] * plate * (1.0 - glyph_alpha));
+    [
+        colour(0),
+        colour(1),
+        colour(2),
+        byte(glyph_alpha + plate * (1.0 - glyph_alpha)),
+    ]
 }
 
 /// Analytic coverage of a rounded rectangle, sampled at a pixel centre.
@@ -246,6 +251,8 @@ pub(crate) struct FpsOverlay {
     bind_group: Option<wgpu::BindGroup>,
     texture_size: (u32, u32),
     strip_size: (u32, u32),
+    reading: Option<(u32, u32)>,
+    last_params: Option<[f32; 8]>,
 }
 
 impl FpsOverlay {
@@ -344,6 +351,8 @@ impl FpsOverlay {
             bind_group: None,
             texture_size: (0, 0),
             strip_size: (0, 0),
+            reading: None,
+            last_params: None,
         }
     }
 
@@ -352,12 +361,12 @@ impl FpsOverlay {
         self.bind_group.is_some()
     }
 
-    /// Uploads `text`; empty or undrawable text clears the counter.
-    pub(crate) fn set_text(&mut self, gpu: &Gpu, text: &str, scale: u32) {
-        let Some(strip) = rasterize(text, scale) else {
-            self.clear();
+    /// Uploads a strip when either the displayed value or its DPI scale changes.
+    pub(crate) fn set_reading(&mut self, gpu: &Gpu, fps: u32, scale: u32) {
+        if self.reading == Some((fps, scale)) {
             return;
-        };
+        }
+        let strip = rasterize(&format!("FPS {fps}"), scale).expect("supported FPS glyphs");
         if self.texture_size != (strip.width, strip.height) {
             self.create_texture(gpu, strip.width, strip.height);
         }
@@ -379,21 +388,14 @@ impl FpsOverlay {
             },
         );
         self.strip_size = (strip.width, strip.height);
-    }
-
-    /// Drops the uploaded strip so nothing is drawn.
-    pub(crate) fn clear(&mut self) {
-        self.texture = None;
-        self.bind_group = None;
-        self.texture_size = (0, 0);
-        self.strip_size = (0, 0);
+        self.reading = Some((fps, scale));
     }
 
     /// Places the strip at `origin` inside a `viewport`, both in device pixels.
     ///
     /// `opacity` is the window opacity, so the counter fades with the pet.
     pub(crate) fn prepare(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         viewport: (u32, u32),
         origin: (u32, u32),
@@ -409,7 +411,10 @@ impl FpsOverlay {
             opacity.clamp(0.0, 1.0),
             0.0,
         ];
-        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
+        if self.last_params != Some(params) {
+            queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
+            self.last_params = Some(params);
+        }
     }
 
     /// Draws the strip after the model or blit in the final surface pass.
@@ -487,6 +492,43 @@ mod tests {
         let alpha = |x: u32, y: u32| strip.pixels[((y * strip.width + x) * 4 + 3) as usize];
         assert!(alpha(0, 0) < 40, "the corner is rounded away");
         assert!(alpha(strip.width / 2, strip.height / 2) > 120);
+    }
+
+    #[test]
+    fn sparse_strip_matches_per_pixel_compositing_at_every_scale() {
+        let text = "FPS 1.23:4-567890";
+        let glyphs: Vec<_> = text.chars().filter_map(glyph).collect();
+        for scale in 1..=MAX_SCALE {
+            let strip = rasterize(text, scale).unwrap();
+            for y in 0..strip.height {
+                for x in 0..strip.width {
+                    let ink = (x / scale)
+                        .checked_sub(3)
+                        .zip((y / scale).checked_sub(2))
+                        .is_some_and(|(col, row)| {
+                            let bit = col % (GLYPH_WIDTH + 1);
+                            bit < GLYPH_WIDTH
+                                && row < GLYPH_HEIGHT
+                                && glyphs.get((col / (GLYPH_WIDTH + 1)) as usize).is_some_and(
+                                    |rows| rows[row as usize] & (1 << (GLYPH_WIDTH - 1 - bit)) != 0,
+                                )
+                        });
+                    let coverage = rounded_rect_coverage(
+                        x as f32 + 0.5,
+                        y as f32 + 0.5,
+                        strip.width as f32,
+                        strip.height as f32,
+                        (3 * scale) as f32,
+                    );
+                    let pixel = premultiplied_colour(
+                        coverage * PLATE_ALPHA,
+                        if ink { TEXT_ALPHA } else { 0.0 },
+                    );
+                    let offset = ((y * strip.width + x) * 4) as usize;
+                    assert_eq!(&strip.pixels[offset..offset + 4], &pixel);
+                }
+            }
+        }
     }
 
     #[test]

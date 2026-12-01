@@ -1,6 +1,6 @@
 //! Download page state; all HTTP, validation and index scans run on a worker.
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -21,10 +21,40 @@ enum Request {
     Download(Vec<String>),
 }
 
+// Keep both facts from the same scan. The picker can replace its catalog on
+// import while a download scan is running. Neither page needs a second copy
+// of the costume lists.
+#[derive(Default)]
+struct PackageIndex {
+    sizes: HashMap<String, u64>,
+    costume_counts: BTreeMap<String, usize>,
+}
+
+impl From<ModelIndex> for PackageIndex {
+    fn from(index: ModelIndex) -> Self {
+        let mut packages = Self::default();
+        for (path, archive) in index.archives {
+            if let Some(key) = path
+                .strip_prefix("models/")
+                .and_then(|p| p.strip_suffix(".zst"))
+            {
+                packages.sizes.insert(key.to_owned(), archive.size);
+            }
+            if let Some(scan) = archive.result {
+                if !scan.costumes.is_empty() {
+                    *packages.costume_counts.entry(scan.character).or_default() +=
+                        scan.costumes.len();
+                }
+            }
+        }
+        packages
+    }
+}
+
 enum Event {
-    Catalog(ModelIndex, Catalog),
+    Catalog(PackageIndex, Catalog),
     Progress(String, Option<DownloadProgress>),
-    Installed(String, ModelIndex, Catalog),
+    Installed(String, PackageIndex, Catalog),
     Failed(String, DownloadError),
     Finished {
         done: usize,
@@ -93,7 +123,7 @@ fn failure_text(lang: Lang, error: &DownloadError) -> String {
 
 pub(super) struct Downloads {
     packages: Vec<ModelPackage>,
-    index: RefCell<ModelIndex>,
+    index: RefCell<PackageIndex>,
     catalog: Rc<RefCell<Catalog>>,
     picker: Rc<Picker>,
     status: RefCell<HashMap<String, Status>>,
@@ -108,7 +138,7 @@ pub(super) struct Downloads {
 impl Downloads {
     pub fn new(
         paths: &Paths,
-        index: &ModelIndex,
+        index: ModelIndex,
         catalog: Rc<RefCell<Catalog>>,
         picker: Rc<Picker>,
         send: Sender,
@@ -127,7 +157,7 @@ impl Downloads {
                         Request::Scan => {
                             let index = index::load_or_scan(&paths.models());
                             let catalog = Catalog::build(&paths.assets(), &index);
-                            if events.send(Event::Catalog(index, catalog)).is_err() {
+                            if events.send(Event::Catalog(index.into(), catalog)).is_err() {
                                 break;
                             }
                         }
@@ -167,7 +197,7 @@ impl Downloads {
                                         let index = index::load_or_scan(&paths.models());
                                         let catalog = Catalog::build(&paths.assets(), &index);
                                         if events
-                                            .send(Event::Installed(key, index, catalog))
+                                            .send(Event::Installed(key, index.into(), catalog))
                                             .is_err()
                                         {
                                             return;
@@ -200,7 +230,7 @@ impl Downloads {
             })?;
         Ok(Rc::new(Self {
             packages,
-            index: RefCell::new(index.clone()),
+            index: RefCell::new(index.into()),
             catalog,
             picker,
             status: RefCell::new(HashMap::new()),
@@ -257,7 +287,7 @@ impl Downloads {
                     .packages
                     .iter()
                     .filter(|package| {
-                        let is_installed = !index.costumes_of(&package.key).is_empty();
+                        let is_installed = index.costume_counts.contains_key(&package.key);
                         is_installed == installed
                     })
                     .map(|package| package.key.clone())
@@ -280,7 +310,12 @@ impl Downloads {
         let this = self.clone();
         window.on_use_package(move |key| {
             if let Some(window) = weak.upgrade() {
-                if !this.index.borrow().costumes_of(&key).is_empty() {
+                if this
+                    .index
+                    .borrow()
+                    .costume_counts
+                    .contains_key(key.as_str())
+                {
                     this.picker.choose_downloaded(&window, &key);
                 }
             }
@@ -416,7 +451,7 @@ impl Downloads {
     pub fn refresh(&self, window: &SettingsWindow) {
         let lang = texts::lang_of(window);
         let index = self.index.borrow();
-        let installed = index.characters();
+        let installed = &index.costume_counts;
         window.set_no_installed_models(installed.is_empty());
         window.set_download_summary(
             lang.format(
@@ -431,40 +466,40 @@ impl Downloads {
         if window.get_download_notice().is_empty() {
             window.set_download_notice(lang.text(Key::DownloadNotice).into());
         }
-        let mut packages = self.packages.clone();
-        for key in &installed {
-            if !packages.iter().any(|package| &package.key == key) {
-                packages.push(ModelPackage {
-                    key: key.clone(),
-                    display: key.clone(),
-                    band_display: lang.text(Key::DownloadCustomCharacter).to_owned(),
-                });
-            }
-        }
+        let custom = installed
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !self.packages.iter().any(|package| package.key == *key));
+        let packages = self
+            .packages
+            .iter()
+            .map(|package| {
+                (
+                    package.key.as_str(),
+                    package.display.as_str(),
+                    package.band_display.as_str(),
+                    true,
+                )
+            })
+            .chain(custom.map(|key| (key, key, lang.text(Key::DownloadCustomCharacter), false)));
         let query = window.get_download_search().trim().to_lowercase();
-        let mut previous_band = String::new();
+        let mut previous_band = "";
         let mut rows = Vec::new();
-        for package in packages {
-            if !format!(
-                "{} {} {}",
-                package.key, package.display, package.band_display
-            )
-            .to_lowercase()
-            .contains(&query)
+        for (key, display, band, available) in packages {
+            if !query.is_empty()
+                && !format!("{key} {display} {band}")
+                    .to_lowercase()
+                    .contains(&query)
             {
                 continue;
             }
-            let entry = index.archives.get(&format!("models/{}.zst", package.key));
-            let costumes = index.costumes_of(&package.key).len();
-            let available = self.packages.iter().any(|remote| remote.key == package.key);
-            let detail = self.detail_text(lang, &package.key).unwrap_or_else(|| {
+            let archive_size = index.sizes.get(key);
+            let costumes = installed.get(key).copied().unwrap_or(0);
+            let detail = self.detail_text(lang, key).unwrap_or_else(|| {
                 (
                     if costumes > 0 {
-                        lang.installed_row(
-                            costumes,
-                            &size(entry.map(|entry| entry.size).unwrap_or(0)),
-                        )
-                    } else if entry.is_some() {
+                        lang.installed_row(costumes, &size(archive_size.copied().unwrap_or(0)))
+                    } else if archive_size.is_some() {
                         lang.text(Key::DownloadBrokenRow).to_owned()
                     } else {
                         lang.text(Key::DownloadNotDownloadedRow).to_owned()
@@ -472,16 +507,16 @@ impl Downloads {
                     0.,
                 )
             });
-            let group_start = previous_band != package.band_display;
-            previous_band = package.band_display.clone();
+            let group_start = previous_band != band;
+            previous_band = band;
             rows.push(DownloadRow {
-                key: package.key.clone().into(),
-                display: package.display.into(),
-                band: package.band_display.into(),
+                key: key.into(),
+                display: display.into(),
+                band: band.into(),
                 group_start,
                 installed: costumes > 0,
                 available,
-                action: if entry.is_some() {
+                action: if archive_size.is_some() {
                     lang.text(Key::DownloadActionUpdate)
                 } else {
                     lang.text(Key::DownloadActionDownload)
@@ -489,7 +524,7 @@ impl Downloads {
                 .into(),
                 detail: detail.0.into(),
                 progress: detail.1,
-                active: *self.active.borrow() == package.key,
+                active: *self.active.borrow() == key,
             });
         }
         window.set_download_rows(ModelRc::new(VecModel::from(rows)));
@@ -520,6 +555,39 @@ mod tests {
     use slint::Model;
 
     #[test]
+    fn download_index_keeps_installed_counts_and_broken_archive_sizes() {
+        let mut index = ModelIndex::default();
+        for (name, size, character) in [
+            ("kasumi", 410, Some("kasumi")),
+            ("custom", 270, Some("custom")),
+            ("extra", 380, Some("custom")),
+            ("broken", 42, None),
+        ] {
+            index.archives.insert(
+                format!("models/{name}.zst"),
+                index::ArchiveEntry {
+                    size,
+                    mtime_ns: 0,
+                    result: character.map(|key| index::ArchiveScan {
+                        character: key.into(),
+                        costumes: vec![index::CostumeEntry {
+                            id: "casual".into(),
+                            path: format!("models/{name}.zst::casual/model.json"),
+                            format: pet_config::ModelFormat::Moc,
+                        }],
+                    }),
+                },
+            );
+        }
+        let packages = PackageIndex::from(index);
+        assert_eq!(packages.costume_counts.get("kasumi"), Some(&1));
+        assert_eq!(packages.costume_counts.get("custom"), Some(&2));
+        assert!(!packages.costume_counts.contains_key("broken"));
+        assert_eq!(packages.sizes.get("broken"), Some(&42));
+        assert_eq!(packages.sizes.get("kasumi"), Some(&410));
+    }
+
+    #[test]
     fn fresh_install_download_page_lists_remote_models_filters_and_exposes_download_actions() {
         slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
             renderer_name: Some("software".into()),
@@ -536,7 +604,7 @@ mod tests {
         let send: Sender = Rc::new(|_| true);
         let picker = Picker::new(Rc::clone(&catalog), &paths, send.clone()).unwrap();
         let downloads =
-            Downloads::new(&paths, &ModelIndex::default(), catalog, picker, send).unwrap();
+            Downloads::new(&paths, ModelIndex::default(), catalog, picker, send).unwrap();
         downloads.wire(&window);
         downloads.refresh(&window);
         assert!(window.get_no_installed_models());

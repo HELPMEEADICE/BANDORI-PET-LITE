@@ -55,7 +55,7 @@ pub struct ModelInfo {
     pub motion_groups: Vec<String>,
     /// Expression names in declaration order.
     pub expression_names: Vec<String>,
-    /// Number of decoded textures.
+    /// Number of textures declared by the model.
     pub texture_count: usize,
     /// Logical canvas width (moc/moc3).
     pub canvas_width: f32,
@@ -97,19 +97,54 @@ pub enum ModelHandle {
 impl ModelHandle {
     /// Loads a model, choosing the adapter from the file name / declared format.
     pub fn load(model_path: &Path) -> Result<Self, Live2dError> {
-        let path = model_path.display().to_string();
+        Self::load_with_textures(model_path, true)
+    }
+
+    /// Loads geometry and animation data. Call [`Self::decode_textures`] to
+    /// upload one atlas at a time without keeping all decoded pixels resident.
+    pub fn load_without_textures(model_path: &Path) -> Result<Self, Live2dError> {
+        Self::load_with_textures(model_path, false)
+    }
+
+    fn load_with_textures(model_path: &Path, decode_textures: bool) -> Result<Self, Live2dError> {
         if !model_path.exists() {
-            return Err(Live2dError::NoParent(path));
+            return Err(Live2dError::NoParent(model_path.display().to_string()));
         }
         let is_moc3 = model_path
             .to_string_lossy()
             .to_ascii_lowercase()
             .ends_with(".model3.json");
         if is_moc3 {
-            Ok(ModelHandle::Moc3(Moc3Adapter::load(model_path)?))
+            Moc3Adapter::load_with_textures(model_path, decode_textures).map(Self::Moc3)
         } else {
-            Ok(ModelHandle::Moc2(Moc2Adapter::load(model_path)?))
+            Moc2Adapter::load_with_textures(model_path, decode_textures).map(Self::Moc2)
         }
+    }
+
+    /// Lazily decodes original RGBA8 textures in manifest order.
+    pub fn decode_textures(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Result<DecodedTexture, Live2dError>> + '_ {
+        let (dir, files) = match self {
+            Self::Moc2(adapter) => {
+                let model = adapter.runtime();
+                (
+                    model.model_dir().expect("loaded model has a parent"),
+                    model.settings().texture_files(),
+                )
+            }
+            Self::Moc3(adapter) => (
+                adapter.model_dir(),
+                adapter.runtime().runtime().model().textures(),
+            ),
+        };
+        files.iter().map(move |file| {
+            let path = dir.join(file);
+            DecodedTexture::load(&path).map_err(|source| Live2dError::Load {
+                path: path.display().to_string(),
+                source,
+            })
+        })
     }
 
     /// Static model facts.
@@ -148,9 +183,15 @@ impl ModelHandle {
 
     /// Advances the model by `delta_seconds`; `false` means the mesh rebuild failed.
     pub fn update(&mut self, delta_seconds: f32) -> bool {
+        self.update_meshes_changed(delta_seconds).is_some()
+    }
+
+    /// Advances animation and returns whether the renderer needs to refresh its
+    /// meshes. Cubism 2 always requests a refresh. `None` means evaluation failed.
+    pub fn update_meshes_changed(&mut self, delta_seconds: f32) -> Option<bool> {
         match self {
-            ModelHandle::Moc2(adapter) => adapter.update(delta_seconds),
-            ModelHandle::Moc3(adapter) => adapter.update(delta_seconds),
+            ModelHandle::Moc2(adapter) => adapter.update(delta_seconds).then_some(true),
+            ModelHandle::Moc3(adapter) => adapter.update_meshes_changed(delta_seconds),
         }
     }
 
@@ -270,5 +311,45 @@ impl ModelHandle {
     /// has to flip y for the former, exactly like Neocari's `render_moc2` example.
     pub fn flips_y(&self) -> bool {
         matches!(self, ModelHandle::Moc2(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_moc3_pose_reuses_meshes_until_tracking_moves() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/neocari/assets/models/Haru/Haru.model3.json");
+        let mut model = ModelHandle::load_without_textures(&path).unwrap();
+        assert!(model.update(0.0));
+        assert_eq!(model.update_meshes_changed(0.0), Some(false));
+        let initial = model.meshes().to_vec();
+        model.set_drag(0.75, -0.5);
+        assert_eq!(model.update_meshes_changed(0.0), Some(true));
+        assert!(model.meshes() != initial);
+        assert_eq!(model.update_meshes_changed(0.0), Some(false));
+        assert!(model.update(0.0));
+    }
+
+    #[test]
+    fn streamed_atlases_match_all_eager_pixels_in_manifest_order() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/neocari/assets/models/Haru/Haru.model3.json");
+        let eager = ModelHandle::load(&path).unwrap();
+        let lazy = ModelHandle::load_without_textures(&path).unwrap();
+        assert!(lazy.textures().is_empty());
+        assert_eq!(lazy.info(), eager.info());
+        assert_eq!(lazy.face_height(), eager.face_height());
+        assert_eq!(lazy.info().texture_count, 2);
+        let atlases = lazy.decode_textures();
+        assert_eq!(atlases.len(), eager.textures().len());
+        for (decoded, expected) in atlases.zip(eager.textures()) {
+            let decoded = decoded.unwrap();
+            assert_eq!(decoded.width(), expected.width());
+            assert_eq!(decoded.height(), expected.height());
+            assert!(decoded.rgba() == expected.rgba());
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! One desktop-pet role: window, renderer, model, behavior, input.
 
+use std::cell::OnceCell;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,6 +27,41 @@ use winit::window::{Window, WindowLevel};
 
 /// Hidden models still advance to keep motion and behavior timers in step.
 const HIDDEN_MODEL_STEP_SECONDS: f32 = 0.1;
+
+pub(crate) struct FrameInput {
+    now: f64,
+    dt: f32,
+    idle_seconds: f64,
+    hour: OnceCell<u32>,
+    #[cfg(not(target_os = "macos"))]
+    cursor: OnceCell<Option<(f32, f32)>>,
+}
+
+impl FrameInput {
+    pub(crate) fn new(now: f64, dt: f32, idle_seconds: f64) -> Self {
+        Self {
+            now,
+            dt,
+            idle_seconds,
+            hour: OnceCell::new(),
+            #[cfg(not(target_os = "macos"))]
+            cursor: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn cursor(&self, window: &Window) -> Option<(f32, f32)> {
+        // X11's global query waits for a server reply. All windows share its
+        // coordinates, as on Windows. macOS scales coordinates per window.
+        #[cfg(not(target_os = "macos"))]
+        {
+            *self.cursor.get_or_init(|| global_cursor(window))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            global_cursor(window)
+        }
+    }
+}
 
 /// Result alias for role construction.
 pub type RoleResult<T> = Result<T, RoleError>;
@@ -131,7 +167,7 @@ impl Role {
     ) -> RoleResult<Self> {
         let started = Instant::now();
         let resolved = cache.resolve(&entry.path)?;
-        let mut model = ModelHandle::load(&resolved.model_path)?;
+        let mut model = ModelHandle::load_without_textures(&resolved.model_path)?;
         let bounds = content_size(model.meshes()).ok_or(RoleError::NoBounds)?;
         let layout = ModelLayout::new(bounds, model.face_height(), model.format());
         let dpr = event_loop
@@ -257,8 +293,7 @@ impl Role {
         };
 
         let matrix = layout.matrix(model.flips_y());
-        let model_gpu = renderer.upload_model(model.meshes(), model.textures(), matrix)?;
-        let textures = Self::take_hit_textures(&mut model);
+        let (model_gpu, textures) = Self::upload_model(&renderer, &model, matrix)?;
 
         let mut behavior = RoleBehavior::new(pet_util::Rng::from_entropy().next_u64());
         let mut behavior_config = RoleBehaviorConfig::from(config);
@@ -491,11 +526,12 @@ impl Role {
             return;
         }
         self.deferred_model_seconds = 0.0;
-        if !self.model.update(elapsed) {
-            warn!("model update failed");
-            return;
+        match self.model.update_meshes_changed(elapsed) {
+            // A previous pose may still await upload, e.g. after a hidden or
+            // dropped frame. An unchanged CPU pose cannot clear that work.
+            Some(changed) => self.meshes_dirty |= changed,
+            None => warn!("model update failed"),
         }
-        self.meshes_dirty = true;
     }
 
     fn wants_frame(&self) -> bool {
@@ -523,9 +559,12 @@ impl Role {
             return false;
         }
         let meshes = self.meshes_dirty.then(|| self.model.meshes());
-        match self.renderer.render(&mut self.model_gpu, meshes) {
-            Ok(()) => {
-                self.meshes_dirty = false;
+        match self
+            .renderer
+            .render_with_mesh_status(&mut self.model_gpu, meshes)
+        {
+            Ok(meshes_current) => {
+                self.meshes_dirty = !meshes_current;
                 if !self.first_frame_done {
                     self.first_frame_done = true;
                     self.sync_visibility();
@@ -574,14 +613,25 @@ impl Role {
 
     /// Passthrough duty cycle: 16 ms while the cursor is near, 125 ms when idle.
     pub fn poll_passthrough(&mut self, config: &Config, now_ms: u64) {
+        self.poll_passthrough_with(config, now_ms, global_cursor);
+    }
+
+    pub(crate) fn poll_passthrough_with(
+        &mut self,
+        config: &Config,
+        now_ms: u64,
+        cursor: impl FnOnce(&Window) -> Option<(f32, f32)>,
+    ) {
         let elapsed = self.last_passthrough_poll.elapsed().as_millis();
         if elapsed < 16 {
             return;
         }
         // A click-through window receives no CursorMoved/Entered events. Use the
         // global cursor so it can become interactive again without a 125ms lag.
-        let near = global_cursor(&self.window)
-            .zip(self.window_rect())
+        let global = cursor(&self.window);
+        let rect = self.window_rect();
+        let near = global
+            .zip(rect)
             .is_some_and(|((cx, cy), (x, y, width, height))| {
                 cx >= x as f32 - 96.0
                     && cy >= y as f32 - 96.0
@@ -593,7 +643,7 @@ impl Role {
             return;
         }
         self.last_passthrough_poll = Instant::now();
-        let should = self.should_be_click_through(config, now_ms);
+        let should = self.click_through_at(config, now_ms, global, rect);
         self.set_click_through(should);
     }
 
@@ -686,10 +736,10 @@ impl Role {
 
     /// Handles cursor movement while dragging; returns whether the window moved.
     pub fn on_cursor_moved_drag(&mut self, cursor: (f32, f32)) -> bool {
-        let Some(global) = global_cursor(&self.window) else {
+        let Some(drag) = self.dragging.as_mut() else {
             return false;
         };
-        let Some(drag) = self.dragging.as_mut() else {
+        let Some(global) = global_cursor(&self.window) else {
             return false;
         };
         // A window's physical desktop coordinates change units as it crosses
@@ -745,23 +795,51 @@ impl Role {
         peer_center: Option<(f32, f32)>,
         own_center: (f32, f32),
     ) -> Vec<Command> {
-        let size = self.window.inner_size();
-        let hour = pet_util::time_of_day::local_hour();
-        let info = self.model.info();
+        let mut commands = Vec::new();
+        self.tick_behavior_into(
+            &FrameInput::new(now, dt, idle_seconds),
+            peer_center,
+            own_center,
+            &mut commands,
+        );
+        commands
+    }
+
+    pub(crate) fn tick_behavior_into(
+        &mut self,
+        frame: &FrameInput,
+        peer_center: Option<(f32, f32)>,
+        own_center: (f32, f32),
+        commands: &mut Vec<Command>,
+    ) {
+        let behavior = self.behavior.config();
+        let track_peer = behavior.mutual_gaze && peer_center.is_some();
+        let track_cursor = !track_peer && behavior.head_tracking;
+        let surface = if track_peer || track_cursor {
+            self.size()
+        } else {
+            (0, 0)
+        };
         // Window events stop outside the window and while it is click-through.
         // Sample the screen cursor every tick, keeping out-of-bounds local
         // coordinates so head tracking still sees targets beyond the window.
-        let cursor_local = global_cursor(&self.window)
-            .zip(self.window_rect())
-            .map(|((cx, cy), (x, y, ..))| (cx - x as f32, cy - y as f32))
-            .or(self.cursor);
+        let cursor_local = if track_cursor {
+            frame
+                .cursor(&self.window)
+                .zip(self.window_rect())
+                .map(|((cx, cy), (x, y, ..))| (cx - x as f32, cy - y as f32))
+                .or(self.cursor)
+        } else {
+            None
+        };
+        let info = self.model.info();
         let context = BehaviorContext {
-            now,
-            dt,
+            now: frame.now,
+            dt: frame.dt,
             cursor_local,
-            surface: (size.width, size.height),
-            idle_seconds,
-            hour,
+            surface,
+            idle_seconds: frame.idle_seconds,
+            hour: *frame.hour.get_or_init(pet_util::time_of_day::local_hour),
             peer_center,
             own_center,
             motion_names: &info.motion_groups,
@@ -769,11 +847,11 @@ impl Role {
             character: &self.character,
             motion_finished: self.model.is_motion_finished(),
         };
-        let commands = self.behavior.tick(&context, self.base_position);
-        for command in &commands {
+        self.behavior
+            .tick_into(&context, self.base_position, commands);
+        for command in commands.iter() {
             self.apply_command(command);
         }
-        commands
     }
 
     fn apply_command(&mut self, command: &Command) {
@@ -828,16 +906,28 @@ impl Role {
 
     /// Should the window be click-through right now?
     pub fn should_be_click_through(&mut self, config: &Config, now_ms: u64) -> bool {
+        self.click_through_at(
+            config,
+            now_ms,
+            global_cursor(&self.window),
+            self.window_rect(),
+        )
+    }
+
+    fn click_through_at(
+        &mut self,
+        config: &Config,
+        now_ms: u64,
+        global: Option<(f32, f32)>,
+        rect: Option<(i32, i32, u32, u32)>,
+    ) -> bool {
         if self.dragging.is_some() {
             return false;
         }
         if self.hide_live2d_model || self.hidden || config.opacity <= 0.0 {
             return true;
         }
-        let Some(global) = global_cursor(&self.window) else {
-            return false;
-        };
-        let Some((x, y, width, height)) = self.window_rect() else {
+        let Some((global, (x, y, width, height))) = global.zip(rect) else {
             return false;
         };
         let outside = global.0 < x as f32
@@ -977,17 +1067,14 @@ impl Role {
         config: &Config,
     ) -> RoleResult<()> {
         let resolved = cache.resolve(&entry.path)?;
-        let mut model = ModelHandle::load(&resolved.model_path)?;
+        let model = ModelHandle::load_without_textures(&resolved.model_path)?;
         let bounds = content_size(model.meshes()).ok_or(RoleError::NoBounds)?;
         let layout = ModelLayout::new(bounds, model.face_height(), model.format());
         let dpr = self.window.scale_factor();
         let scale = config.effective_scale_percent(dpr);
         let (width, height) = layout.window_size(scale, dpr);
         let matrix = layout.matrix(model.flips_y());
-        let model_gpu = self
-            .renderer
-            .upload_model(model.meshes(), model.textures(), matrix)?;
-        let textures = Self::take_hit_textures(&mut model);
+        let (model_gpu, textures) = Self::upload_model(&self.renderer, &model, matrix)?;
 
         self.model = model;
         self.model_gpu = model_gpu;
@@ -1029,25 +1116,30 @@ impl Role {
         Ok(())
     }
 
-    fn take_hit_textures(model: &mut ModelHandle) -> Arc<Vec<AlphaTexture>> {
-        // Consume one texture at a time: release its RGBA allocation as soon as
-        // its alpha has been extracted. The GPU owns the unchanged full pixels.
+    fn upload_model(
+        renderer: &SceneRenderer,
+        model: &ModelHandle,
+        matrix: neocari::core::Matrix44,
+    ) -> RoleResult<(ModelGpu, Arc<Vec<AlphaTexture>>)> {
+        let decoded = model.decode_textures();
+        let mut textures = Vec::with_capacity(decoded.len());
         let mut rgba_bytes = 0;
-        let textures: Vec<_> = model
-            .take_textures()
-            .into_iter()
-            .map(|texture| {
+        let model_gpu = renderer.upload_model_streaming(
+            model.meshes(),
+            matrix,
+            decoded.map(|texture| texture.map_err(RoleError::from)),
+            |texture| {
                 rgba_bytes += texture.rgba().len();
-                AlphaTexture::from(texture)
-            })
-            .collect();
+                textures.push(AlphaTexture::from(texture));
+            },
+        )?;
         let alpha_bytes: usize = textures.iter().map(AlphaTexture::byte_len).sum();
         info!(
             alpha_bytes,
             released_rgba_bytes = rgba_bytes,
             "CPU textures reduced to lossless alpha"
         );
-        Arc::new(textures)
+        Ok((model_gpu, Arc::new(textures)))
     }
 
     /// Applies the OBS capture style without recreating the window.

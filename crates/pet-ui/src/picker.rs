@@ -3,7 +3,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender as ChannelSender};
+use std::sync::Arc;
 
 use pet_assets::catalog::Catalog;
 use pet_config::{Config, ModelPickerState, Paths, SettingsPatch};
@@ -16,12 +18,12 @@ use super::{CostumeItem, PickerCard, PickerRow, Sender, SettingsWindow};
 
 enum Request {
     Portrait(String, String),
-    Preview(String, String),
+    Preview(u64, String, String),
     Import(PathBuf, Lang),
 }
 enum ResultItem {
     Portrait(String, Option<PathBuf>),
-    Preview(String, Result<PathBuf, String>),
+    Preview(u64, String, Result<PathBuf, String>),
     Import(Result<Catalog, String>),
 }
 
@@ -35,6 +37,7 @@ pub(super) struct Picker {
     results: Receiver<ResultItem>,
     send: Sender,
     pinned: RefCell<String>,
+    preview_generation: Arc<AtomicU64>,
 }
 
 impl Picker {
@@ -46,6 +49,8 @@ impl Picker {
         let (requests, receiver) = channel();
         let (results, result_rx) = channel();
         let worker_paths = paths.clone();
+        let preview_generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&preview_generation);
         std::thread::Builder::new()
             .name("bandori-picker-assets".into())
             .spawn(move || {
@@ -56,26 +61,21 @@ impl Picker {
                 while let Ok(request) = receiver.recv() {
                     let result = match request {
                         Request::Portrait(character, archive) => {
-                            let mut picture = None;
-                            for member in [
-                                "character.png".to_owned(),
-                                format!("{character}/character.png"),
-                                "character.jpg".to_owned(),
-                                format!("{character}/character.jpg"),
-                                "character.webp".to_owned(),
-                                format!("{character}/character.webp"),
-                            ] {
-                                if let Ok(path) =
-                                    cache.extract_member(&format!("{archive}::{member}"))
-                                {
-                                    picture = Some(path);
-                                    break;
-                                }
-                            }
+                            let picture = cache
+                                .extract_portrait(Path::new(&archive), &character)
+                                .ok()
+                                .flatten();
                             ResultItem::Portrait(character, picture)
                         }
-                        Request::Preview(key, path) => {
-                            ResultItem::Preview(key, super::preview::render(&worker_paths, &path))
+                        Request::Preview(generation, key, path) => {
+                            if worker_generation.load(Ordering::Relaxed) != generation {
+                                continue;
+                            }
+                            ResultItem::Preview(
+                                generation,
+                                key,
+                                super::preview::render(&worker_paths, &path),
+                            )
                         }
                         Request::Import(path, lang) => {
                             ResultItem::Import(import_archive(&worker_paths, &path, lang))
@@ -96,6 +96,7 @@ impl Picker {
             results: result_rx,
             send,
             pinned: RefCell::new(String::new()),
+            preview_generation,
         }))
     }
 
@@ -247,6 +248,7 @@ impl Picker {
     }
 
     pub fn close_preview(&self, window: &SettingsWindow) {
+        self.preview_generation.fetch_add(1, Ordering::Relaxed);
         self.pinned.borrow_mut().clear();
         window.set_preview_visible(false);
         window.set_preview_costume("".into());
@@ -296,6 +298,9 @@ impl Picker {
         window.set_preview_status(texts::lang_of(window).text(Key::PreviewGenerating).into());
         window.set_preview_visible(true);
         let _ = self.requests.send(Request::Preview(
+            self.preview_generation
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1),
             format!("{character}:{id}"),
             costume.path.clone(),
         ));
@@ -323,7 +328,7 @@ impl Picker {
         }
     }
 
-    pub fn poll(&self, window: &SettingsWindow, active_character: &str) {
+    pub fn poll(&self, window: &SettingsWindow, is_active: impl Fn(&str) -> bool) {
         let mut refresh = false;
         while let Ok(result) = self.results.try_recv() {
             match result {
@@ -331,7 +336,7 @@ impl Picker {
                     if let Some(picture) =
                         path.and_then(|path| slint::Image::load_from_path(&path).ok())
                     {
-                        if character == active_character {
+                        if is_active(&character) {
                             window.set_portrait(picture.clone());
                             window.set_has_portrait(true);
                         }
@@ -339,8 +344,9 @@ impl Picker {
                         refresh = true;
                     }
                 }
-                ResultItem::Preview(key, result) => {
-                    if window.get_preview_visible()
+                ResultItem::Preview(generation, key, result) => {
+                    if generation == self.preview_generation.load(Ordering::Relaxed)
+                        && window.get_preview_visible()
                         && key
                             == format!(
                                 "{}:{}",
@@ -387,6 +393,9 @@ impl Picker {
     }
 
     pub fn refresh(&self, window: &SettingsWindow) {
+        if !window.get_picking_model() {
+            return;
+        }
         let catalog = self.catalog.borrow();
         let state = self.state.borrow();
         let lang = texts::lang_of(window);
@@ -565,7 +574,7 @@ fn band_logo(paths: &Paths, id: &str, logo: &str) -> slint::Image {
         "ikka_dumb_rock" => include_bytes!("../../../assets/band_logo/ikkadumbrock.png"),
         _ => return slint::Image::default(),
     };
-    let Ok(pixels) = image::load_from_memory(bytes).map(|image| image.to_rgba8()) else {
+    let Ok(pixels) = image::load_from_memory(bytes).map(|image| image.into_rgba8()) else {
         return slint::Image::default();
     };
     slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
