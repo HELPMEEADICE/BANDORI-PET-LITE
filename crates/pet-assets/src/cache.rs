@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -293,15 +293,20 @@ impl ModelCache {
             if !destination_path.starts_with(destination) {
                 continue;
             }
-            if let Some(parent) = destination_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| CacheError::Io(format!("{}: {error}", parent.display())))?;
+            // Stream large atlases and model binaries with bounded memory. Only
+            // publish a complete member, including when replacing a cached file.
+            let parent = destination_path.parent().expect("member has a filename");
+            fs::create_dir_all(parent)
+                .map_err(|error| CacheError::Io(format!("{}: {error}", parent.display())))?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)
+                .map_err(|error| CacheError::Io(format!("{}: {error}", parent.display())))?;
+            let written = io::copy(&mut entry, file.as_file_mut()).map_err(|error| {
+                CacheError::Io(format!("{}: {error}", destination_path.display()))
+            })?;
+            if written != entry.size() {
+                return Err(CacheError::Tar(format!("truncated member {raw_path}")));
             }
-            let mut buffer = Vec::new();
-            entry
-                .read_to_end(&mut buffer)
-                .map_err(|error| CacheError::Io(error.to_string()))?;
-            fs::write(&destination_path, &buffer).map_err(|error| {
+            file.persist(&destination_path).map_err(|error| {
                 CacheError::Io(format!("{}: {error}", destination_path.display()))
             })?;
             extracted += 1;
@@ -587,6 +592,30 @@ mod tests {
         assert!(fs::read_to_string(&resolved.model_path)
             .unwrap()
             .contains("\"v\":2"));
+    }
+
+    #[test]
+    fn truncated_member_preserves_previous_file_during_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        fs::create_dir(&models).unwrap();
+        let archive = build_archive(&models, "kasumi", &[("casual/model.json", "previous")]);
+        let cache = ModelCache::new(dir.path().join("cache"), &models);
+        let spec = "models/kasumi.zst::casual/model.json";
+        let previous = cache.resolve(spec).unwrap();
+
+        let mut header = tar::Header::new_gnu();
+        header.set_size(256 * 1024);
+        header.set_mode(0o644);
+        header.set_path("casual/model.json").unwrap();
+        header.set_cksum();
+        let mut truncated = header.as_bytes().to_vec();
+        truncated.resize(512 + 128 * 1024, b'x');
+        let compressed = zstd::stream::encode_all(truncated.as_slice(), 1).unwrap();
+        fs::write(archive, compressed).unwrap();
+
+        assert!(cache.resolve(spec).is_err());
+        assert_eq!(fs::read(previous.model_path).unwrap(), b"previous");
     }
 
     #[test]

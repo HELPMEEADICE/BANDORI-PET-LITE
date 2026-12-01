@@ -67,7 +67,7 @@ impl UiSupervisor {
 
     /// Starts the settings process if it is not running.
     pub fn ensure_running(&mut self) {
-        if self.is_running() || self.connected {
+        if self.connected || self.is_running() {
             return;
         }
         if !self.executable.exists() {
@@ -96,7 +96,7 @@ impl UiSupervisor {
 
     /// Restarts a previously launched child after the cooldown and IPC disconnect.
     pub fn tick(&mut self) {
-        if self.is_running() || self.connected {
+        if self.connected || self.is_running() {
             return;
         }
         let Some(last) = self.last_start_attempt else {

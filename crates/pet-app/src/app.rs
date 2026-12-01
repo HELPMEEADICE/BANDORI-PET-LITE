@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use pet_assets::catalog::Catalog;
 use pet_assets::{index, ModelCache};
-use pet_config::{ApplyLevel, Config, LoadOutcome, Paths};
+use pet_config::{ApplyLevel, Config, Paths};
 use pet_i18n::Key;
 use pet_ipc::{pipe_name, Message, ModelData, SettingsPage};
 use pet_window::placement;
@@ -16,7 +16,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
 use crate::ipc_host::{IpcEvent, IpcHost};
-use crate::role::Role;
+use crate::role::{FrameInput, Role};
 use crate::tray::{Tray, TrayEvent};
 use crate::ui_process::UiSupervisor;
 
@@ -29,12 +29,13 @@ type DragPeer = (usize, (i32, i32), (i32, i32));
 pub struct PetApp {
     paths: Paths,
     config: Config,
-    load: LoadOutcome,
+    first_run: bool,
     cache: ModelCache,
     /// Loaded lazily: scanning 64 archives must not delay the first frame.
     catalog: Option<Catalog>,
     roles: Vec<Role>,
     peer_centers: Vec<(f32, f32)>,
+    behavior_commands: Vec<pet_behavior::Command>,
     /// Window creation must run inside the active winit event loop.
     roles_dirty: bool,
     tray: Option<Tray>,
@@ -76,12 +77,13 @@ impl PetApp {
         for warning in &load.warnings {
             warn!(%warning, "config warning");
         }
-        let mut config = load.config.clone();
+        let first_run = load.is_first_run();
+        let mut config = load.config;
         config.normalize_models();
 
         // Scan on first run or without configured roles. Existing configured
         // installations keep the lazy scan so the first frame appears promptly.
-        let catalog = if load.is_first_run() || config.models.is_empty() {
+        let catalog = if first_run || config.models.is_empty() {
             Some(Self::scan_catalog(&paths))
         } else {
             None
@@ -96,16 +98,17 @@ impl PetApp {
         let tray = None;
         let tray_sender = Some(tray_tx);
         let create_tray = enable_tray;
-        let config_dirty = load.is_first_run() || !load.warnings.is_empty();
+        let config_dirty = first_run || !load.warnings.is_empty();
 
         Ok(Self {
             paths,
             config,
-            load,
+            first_run,
             cache,
             catalog,
             roles: Vec::new(),
             peer_centers: Vec::new(),
+            behavior_commands: Vec::new(),
             roles_dirty: true,
             tray,
             ipc,
@@ -207,7 +210,7 @@ impl PetApp {
             return;
         }
         self.reconcile_roles(event_loop);
-        if self.roles.is_empty() || self.load.is_first_run() {
+        if self.roles.is_empty() || self.first_run {
             self.open_settings(SettingsPage::Model);
         }
     }
@@ -244,7 +247,7 @@ impl PetApp {
             model,
             // A missing config or an empty model list is the real "first run"; an
             // empty role list right after start-up is not.
-            first_run: self.load.is_first_run() || self.config.models.is_empty(),
+            first_run: self.first_run || self.config.models.is_empty(),
         });
     }
 
@@ -432,9 +435,21 @@ impl PetApp {
         if self.headless {
             return;
         }
-        let entries: Vec<_> = self.config.models.clone();
-        let mut new_roles: Vec<Role> = Vec::new();
+        let entries = &self.config.models;
+        let mut new_roles = Vec::with_capacity(entries.len());
         let mut reusable: Vec<Role> = std::mem::take(&mut self.roles);
+        // Keep only the placement rectangles of removed characters while their
+        // replacements load, so old models and GPU textures can be freed first.
+        let mut removed_rects = Vec::new();
+        reusable.retain(|role| {
+            let keep = entries
+                .iter()
+                .any(|entry| entry.character == role.character);
+            if !keep {
+                removed_rects.extend(role.window_rect());
+            }
+            keep
+        });
         for entry in entries {
             // Reuse the window when the character/costume pair is unchanged.
             if let Some(position) = reusable.iter().position(|role| {
@@ -453,7 +468,7 @@ impl PetApp {
                 .position(|role| role.character == entry.character)
             {
                 let mut role = reusable.remove(position);
-                match role.swap_model(&entry, &self.cache, &self.config) {
+                match role.swap_model(entry, &self.cache, &self.config) {
                     Ok(()) => {
                         role.set_behavior_config(&self.config);
                         role.apply_display_settings(&self.config);
@@ -474,7 +489,7 @@ impl PetApp {
             } else {
                 match Role::create(
                     event_loop,
-                    &entry,
+                    entry,
                     &self.config,
                     &self.paths,
                     &self.cache,
@@ -487,6 +502,7 @@ impl PetApp {
                                 .iter()
                                 .chain(reusable.iter())
                                 .filter_map(Role::window_rect)
+                                .chain(removed_rects.iter().copied())
                                 .collect();
                             role.place_apart(&occupied);
                         }
@@ -770,16 +786,20 @@ impl PetApp {
             .as_secs_f32()
             .clamp(0.001, 0.1);
         self.last_frame = frame_start;
-        let now = self.now();
-        let now_ms = self.now_ms();
+        let elapsed = frame_start - self.started;
+        let now = elapsed.as_secs_f64();
+        let now_ms = elapsed.as_millis() as u64;
+        let frame = FrameInput::new(now, dt, now);
 
-        // Peer centers for mutual gaze (recomputed every tick, cheap for ≤8 roles).
+        // Native geometry queries are only needed for mutual gaze with a peer.
         self.peer_centers.clear();
-        self.peer_centers
-            .extend(self.roles.iter().map(Role::center));
+        if self.config.live2d_mutual_gaze_enabled && self.roles.len() > 1 {
+            self.peer_centers
+                .extend(self.roles.iter().map(Role::center));
+        }
 
         for (index, role) in self.roles.iter_mut().enumerate() {
-            let own = self.peer_centers[index];
+            let own = self.peer_centers.get(index).copied().unwrap_or_default();
             let nearest_peer = self
                 .peer_centers
                 .iter()
@@ -795,10 +815,9 @@ impl PetApp {
                 })
                 .copied();
             role.advance_model(dt);
-            let idle_seconds = now; // the behavior keeps its own interaction clock
-            role.tick_behavior(now, dt, idle_seconds, nearest_peer, own);
+            role.tick_behavior_into(&frame, nearest_peer, own, &mut self.behavior_commands);
             role.guard_topmost(self.config.game_topmost);
-            role.poll_passthrough(&self.config, now_ms);
+            role.poll_passthrough_with(&self.config, now_ms, |window| frame.cursor(window));
         }
         // Persist while dragging-induced changes settle.
         if self.config_dirty && self.last_config_save.elapsed() > Duration::from_secs(2) {
@@ -1110,7 +1129,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let session = format!("model-startup-{}", std::process::id());
         let mut app = PetApp::new_with(Paths::with_root(root.path()), &session, false).unwrap();
-        assert!(app.load.is_first_run());
+        assert!(app.first_run);
         assert!(!app.ensure_role_entries());
 
         std::fs::create_dir_all(root.path().join("models")).unwrap();

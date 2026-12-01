@@ -96,8 +96,9 @@ fn pass<'a>(
 
 struct Harness<'a> {
     gpu: &'a Gpu,
-    renderer: WgpuLive2dRenderer,
+    renderer: Arc<WgpuLive2dRenderer>,
     format: wgpu::TextureFormat,
+    reference_mask_target: WgpuMaskRenderTarget,
     blit: Blit,
     overlay: overlay::FpsOverlay,
 }
@@ -105,10 +106,13 @@ struct Harness<'a> {
 impl<'a> Harness<'a> {
     fn new(gpu: &'a Gpu, format: wgpu::TextureFormat) -> Self {
         let mut overlay = overlay::FpsOverlay::create(&gpu.device, format);
-        overlay.set_text(gpu, "FPS 60", 2);
+        overlay.set_reading(gpu, 60, 2);
+        let renderer = gpu.renderer(format);
+        assert!(Arc::ptr_eq(&renderer, &gpu.renderer(format)));
         Self {
             gpu,
-            renderer: WgpuLive2dRenderer::new(&gpu.device, format),
+            reference_mask_target: create_mask_target(gpu, &renderer).unwrap(),
+            renderer,
             format,
             blit: Blit::new(&gpu.device, format),
             overlay,
@@ -116,7 +120,7 @@ impl<'a> Harness<'a> {
     }
 
     fn pixels(
-        &self,
+        &mut self,
         model: &ModelGpu,
         quality: f32,
         opacity: f32,
@@ -151,7 +155,7 @@ impl<'a> Harness<'a> {
                 scale_dim(SIZE, quality),
                 scale_dim(SIZE, quality),
                 self.format,
-                &self.blit,
+                self.blit.clone(),
             )
         });
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -161,7 +165,7 @@ impl<'a> Harness<'a> {
             {
                 let mut pass = pass(
                     &mut encoder,
-                    model.mask_target.view(),
+                    self.reference_mask_target.view(),
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 );
                 self.renderer
@@ -186,7 +190,7 @@ impl<'a> Harness<'a> {
                         &model.mesh_buffers,
                         &model.textures,
                         &model.clipping,
-                        &model.mask_target,
+                        &self.reference_mask_target,
                         &model.transform,
                     )
                     .unwrap();
@@ -212,7 +216,6 @@ impl<'a> Harness<'a> {
                 model,
                 &view,
                 intermediate.as_ref(),
-                &self.blit,
                 show_fps.then_some(&self.overlay),
             )
             .unwrap();
@@ -273,15 +276,26 @@ fn gpu_render_regressions() {
         wgpu::TextureFormat::Rgba8Unorm,
         wgpu::TextureFormat::Bgra8UnormSrgb,
     ] {
-        let harness = Harness::new(&gpu, format);
+        let mut harness = Harness::new(&gpu, format);
         for moc2 in [true, false] {
             let mut matrix = Matrix44::identity();
             if moc2 {
                 matrix.scale(1.0, -1.0);
             }
-            let mut model =
-                ModelGpu::new(&gpu, &harness.renderer, &meshes(0, moc2), &textures, matrix)
-                    .unwrap();
+            let mut uploaded = 0;
+            let mut model = ModelGpu::from_stream(
+                &gpu,
+                &harness.renderer,
+                &meshes(0, moc2),
+                matrix,
+                textures.iter().cloned().map(Ok::<_, RenderError>),
+                |texture| {
+                    assert_eq!(texture.rgba(), textures[uploaded].rgba());
+                    uploaded += 1;
+                },
+            )
+            .unwrap();
+            assert_eq!(uploaded, textures.len());
             for frame in 0..7 {
                 let meshes = meshes(frame, moc2);
                 let context_storage = model.clipping_plan.contexts().as_ptr();
@@ -293,6 +307,10 @@ fn gpu_render_regressions() {
                     .unwrap();
                 let reference =
                     ModelGpu::new(&gpu, &harness.renderer, &meshes, &textures, matrix).unwrap();
+                assert_eq!(
+                    reference.mask_target.is_some(),
+                    !reference.clipping.contexts().is_empty()
+                );
                 assert_eq!(
                     model.clipping_plan, reference.clipping_plan,
                     "frame {frame}"
@@ -327,6 +345,15 @@ fn gpu_render_regressions() {
             }
             // Removing all masks, hiding the only clipped mesh, and showing it
             // again must switch paths without sampling an old mask atlas.
+            let mut model = ModelGpu::new(
+                &gpu,
+                &harness.renderer,
+                &[quad(0, 0, 0.5, 0.0, 0.0, vec![])],
+                &textures,
+                matrix,
+            )
+            .unwrap();
+            assert!(model.mask_target.is_none());
             for (masks, opacity) in [(vec![], 0.8), (vec![0], 0.0), (vec![0], 0.8)] {
                 let meshes = vec![
                     quad(0, 0, 0.5, 0.0, 0.0, vec![]),
@@ -338,12 +365,25 @@ fn gpu_render_regressions() {
                 let reference =
                     ModelGpu::new(&gpu, &harness.renderer, &meshes, &textures, matrix).unwrap();
                 assert_eq!(model.clipping_plan, reference.clipping_plan);
+                assert_eq!(
+                    model.mask_target.is_some(),
+                    !reference.clipping.contexts().is_empty()
+                );
                 let actual = harness.pixels(&model, 1.0, 1.0, true, false);
                 let expected = harness.pixels(&reference, 1.0, 1.0, true, true);
                 assert!(actual
                     .iter()
                     .zip(&expected)
                     .all(|(a, b)| a.abs_diff(*b) <= 1));
+                let preview = ModelGpu::with_textures(
+                    &gpu,
+                    &harness.renderer,
+                    WgpuMeshBuffers::from_static_drawables(&gpu.device, &meshes).unwrap(),
+                    &textures,
+                    matrix,
+                )
+                .unwrap();
+                assert_eq!(harness.pixels(&preview, 1.0, 1.0, true, false), actual);
             }
         }
     }

@@ -11,16 +11,17 @@
 //!   → apply_parameter_overrides → apply_physics(dt) → apply_pose(dt) → update_meshes
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Path, PathBuf};
 
-use neocari::assets::{load_model_runtime, DecodedTexture, RuntimeModel};
+use neocari::assets::{
+    load_model_runtime, load_model_runtime_without_textures, DecodedTexture, RuntimeModel,
+};
 use neocari::expression::{load_expression, ExpressionManager};
-use neocari::json::{Expression3, Motion3};
+use neocari::json::Expression3;
 use neocari::moc3::Moc3DrawableMesh;
 use neocari::motion::{load_motion, MotionPlayer};
 use pet_config::ModelFormat;
-use pet_util::Rng;
 
 use crate::blink::BlinkBreath;
 use crate::transition::PoseTransition;
@@ -42,7 +43,7 @@ const MAX_ANGLE_DEGREES: f32 = 30.0;
 
 struct PlayingMotion {
     group: String,
-    player: MotionPlayer,
+    slot: usize,
 }
 
 /// Cubism 3+ model plus motion/expression/blink plumbing.
@@ -51,17 +52,21 @@ pub struct Moc3Adapter {
     model_dir: PathBuf,
     info: ModelInfo,
     face_height: Option<f32>,
-    motion_paths: HashMap<String, Vec<PathBuf>>,
     expression_paths: HashMap<String, PathBuf>,
-    motion_cache: HashMap<PathBuf, Motion3>,
+    // Keep one player per visited file, including when groups share a clip.
+    // An active slot avoids both cloning curves on replay and per-frame lookups.
+    motion_slots: HashMap<PathBuf, usize>,
+    motion_players: Vec<MotionPlayer>,
     expression_cache: HashMap<String, Expression3>,
     player: Option<PlayingMotion>,
     /// Cross-fades the pose across motion starts, ends and replacements.
     transition: PoseTransition,
     expressions: ExpressionManager,
     blink: BlinkBreath,
-    eye_blink_ids: Vec<String>,
-    has_breath: bool,
+    tracking_indices: [Option<usize>; 6],
+    eye_blink_indices: Vec<usize>,
+    breath_index: Option<usize>,
+    mouth_index: Option<usize>,
     view: (f32, f32),
     mouth_open: f32,
 }
@@ -69,7 +74,19 @@ pub struct Moc3Adapter {
 impl Moc3Adapter {
     /// Loads a `.model3.json` and indexes its motions and expressions.
     pub fn load(model_path: &Path) -> Result<Self, Live2dError> {
-        let model = load_model_runtime(model_path).map_err(|source| Live2dError::Load {
+        Self::load_with_textures(model_path, true)
+    }
+
+    pub(crate) fn load_with_textures(
+        model_path: &Path,
+        decode_textures: bool,
+    ) -> Result<Self, Live2dError> {
+        let model = if decode_textures {
+            load_model_runtime(model_path)
+        } else {
+            load_model_runtime_without_textures(model_path)
+        }
+        .map_err(|source| Live2dError::Load {
             path: model_path.display().to_string(),
             source,
         })?;
@@ -78,53 +95,58 @@ impl Moc3Adapter {
             .ok_or_else(|| Live2dError::NoParent(model_path.display().to_string()))?
             .to_path_buf();
 
-        let mut motion_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        let mut motion_groups = Vec::new();
+        let manifest = model.runtime().model();
+        let motion_groups = manifest
+            .motions()
+            .iter()
+            .filter(|(_, references)| !references.is_empty())
+            .map(|(group, _)| group.clone())
+            .collect();
         let mut expression_paths = HashMap::new();
         let mut expression_names = Vec::new();
-        {
-            let json = model.runtime().model();
-            for (group, references) in json.motions() {
-                let files: Vec<PathBuf> = references
-                    .iter()
-                    .map(|reference| model_dir.join(reference.file()))
-                    .collect();
-                if files.is_empty() {
-                    continue;
-                }
-                motion_groups.push(group.clone());
-                motion_paths.insert(group.clone(), files);
-            }
-            for reference in json.expressions() {
-                expression_names.push(reference.name().to_owned());
-                expression_paths.insert(
-                    reference.name().to_owned(),
-                    model_dir.join(reference.file()),
-                );
-            }
+        for reference in manifest.expressions() {
+            expression_names.push(reference.name().to_owned());
+            expression_paths.insert(
+                reference.name().to_owned(),
+                model_dir.join(reference.file()),
+            );
         }
 
-        let canvas = model.runtime().canvas();
-        let mut eye_blink_ids = Vec::new();
-        for group in model.runtime().model().groups() {
-            if group.name().eq_ignore_ascii_case("EyeBlink") {
-                eye_blink_ids.extend(group.ids().iter().cloned());
-            }
-        }
-        if eye_blink_ids.is_empty() {
-            eye_blink_ids.extend(FALLBACK_EYE_IDS.iter().map(|id| (*id).to_owned()));
-        }
-        let has_breath = model
-            .runtime()
-            .parameter_ids()
+        let runtime = model.runtime();
+        let canvas = runtime.canvas();
+        let tracking_indices = [
+            PARAM_ANGLE_X,
+            PARAM_ANGLE_Y,
+            PARAM_ANGLE_Z,
+            PARAM_BODY_ANGLE_X,
+            PARAM_EYE_BALL_X,
+            PARAM_EYE_BALL_Y,
+        ]
+        .map(|id| runtime.parameter_index(id));
+        let mut eye_ids = manifest
+            .groups()
             .iter()
-            .any(|id| id == PARAM_BREATH);
+            .filter(|group| group.name().eq_ignore_ascii_case("EyeBlink"))
+            .flat_map(|group| group.ids())
+            .peekable();
+        let eye_blink_indices = if eye_ids.peek().is_some() {
+            eye_ids
+                .filter_map(|id| runtime.parameter_index(id))
+                .collect()
+        } else {
+            FALLBACK_EYE_IDS
+                .iter()
+                .filter_map(|id| runtime.parameter_index(id))
+                .collect()
+        };
+        let breath_index = runtime.parameter_index(PARAM_BREATH);
+        let mouth_index = runtime.parameter_index(PARAM_MOUTH_OPEN_Y);
 
         let info = ModelInfo {
             format: ModelFormat::Moc3,
             motion_groups,
             expression_names,
-            texture_count: model.textures().len(),
+            texture_count: model.runtime().model().textures().len(),
             canvas_width: canvas.width() as f32,
             canvas_height: canvas.height() as f32,
         };
@@ -136,16 +158,18 @@ impl Moc3Adapter {
             model_dir,
             info,
             face_height,
-            motion_paths,
             expression_paths,
-            motion_cache: HashMap::new(),
+            motion_slots: HashMap::new(),
+            motion_players: Vec::new(),
             expression_cache: HashMap::new(),
             player: None,
             transition: PoseTransition::default(),
             expressions: ExpressionManager::new(),
             blink: BlinkBreath::new(seed),
-            eye_blink_ids,
-            has_breath,
+            tracking_indices,
+            eye_blink_indices,
+            breath_index,
+            mouth_index,
             view: (0.0, 0.0),
             mouth_open: 0.0,
         })
@@ -179,12 +203,6 @@ impl Moc3Adapter {
     /// Advances one frame (see the module docs for the exact order).
     pub fn update(&mut self, delta_seconds: f32) -> bool {
         let delta = delta_seconds.clamp(0.0, 0.25);
-        let mut rng = Rng::seeded(
-            self.player
-                .as_ref()
-                .map_or(1, |player| player.player.time() as u64 + 7),
-        );
-        let _ = &mut rng; // blink has its own generator
         let blink = self.blink.tick(delta);
 
         let Self {
@@ -192,10 +210,13 @@ impl Moc3Adapter {
             player,
             transition,
             expressions,
-            eye_blink_ids,
+            motion_players,
+            tracking_indices,
+            eye_blink_indices,
             view,
             mouth_open,
-            has_breath,
+            breath_index,
+            mouth_index,
             ..
         } = self;
         let runtime = model.runtime_mut();
@@ -204,27 +225,37 @@ impl Moc3Adapter {
 
         // Tracking / blink / breath / mouth go through the override channel so the
         // motion curves cannot fight them (spec §2.3: overrides are applied last).
-        runtime.set_parameter_override(PARAM_ANGLE_X, view.0 * MAX_ANGLE_DEGREES);
-        runtime.set_parameter_override(PARAM_ANGLE_Y, view.1 * MAX_ANGLE_DEGREES);
-        runtime.set_parameter_override(PARAM_ANGLE_Z, 0.0);
-        runtime.set_parameter_override(PARAM_BODY_ANGLE_X, view.0 * MAX_ANGLE_DEGREES * 0.3);
-        runtime.set_parameter_override(PARAM_EYE_BALL_X, view.0);
-        runtime.set_parameter_override(PARAM_EYE_BALL_Y, view.1);
-        for id in eye_blink_ids.iter() {
-            runtime.set_parameter_override(id, blink.eye_open);
+        let tracking = [
+            view.0 * MAX_ANGLE_DEGREES,
+            view.1 * MAX_ANGLE_DEGREES,
+            0.0,
+            view.0 * MAX_ANGLE_DEGREES * 0.3,
+            view.0,
+            view.1,
+        ];
+        for (&index, value) in tracking_indices.iter().zip(tracking) {
+            if let Some(index) = index {
+                runtime.set_parameter_override_by_index(index, value);
+            }
         }
-        if *has_breath {
-            runtime.set_parameter_override(PARAM_BREATH, blink.breath);
+        for &index in eye_blink_indices.iter() {
+            runtime.set_parameter_override_by_index(index, blink.eye_open);
+        }
+        if let Some(index) = *breath_index {
+            runtime.set_parameter_override_by_index(index, blink.breath);
         }
         if *mouth_open > 0.0 {
-            runtime.set_parameter_override(PARAM_MOUTH_OPEN_Y, *mouth_open);
+            if let Some(index) = *mouth_index {
+                runtime.set_parameter_override_by_index(index, *mouth_open);
+            }
         }
 
         let mut motion_ended = false;
-        if let Some(playing) = player.as_mut() {
-            playing.player.tick(delta);
-            playing.player.apply(runtime);
-            if playing.player.is_finished() {
+        if let Some(playing) = player.as_ref() {
+            let clip = &mut motion_players[playing.slot];
+            clip.tick(delta);
+            clip.apply(runtime);
+            if clip.is_finished() {
                 *player = None;
                 motion_ended = true;
             }
@@ -276,30 +307,39 @@ impl Moc3Adapter {
     /// The pose on screen is kept as the source of a short cross-fade, so
     /// replacing a running clip never snaps.
     pub fn play_motion(&mut self, group: &str) -> bool {
-        let Some(paths) = self.motion_paths.get(group) else {
+        let Some(reference) = self
+            .model
+            .runtime()
+            .model()
+            .motions()
+            .get(group)
+            .and_then(|files| files.first())
+        else {
             tracing::warn!(group, "unknown moc3 motion group");
             return false;
         };
-        let Some(path) = paths.first().cloned() else {
-            return false;
-        };
-        let motion = match self.motion_cache.get(&path) {
-            Some(motion) => motion.clone(),
-            None => match load_motion(&path) {
-                Ok(motion) => {
-                    self.motion_cache.insert(path.clone(), motion.clone());
-                    motion
-                }
-                Err(error) => {
-                    tracing::warn!(group, path = %path.display(), %error, "failed to load motion");
-                    return false;
-                }
-            },
+        let path = self.model_dir.join(reference.file());
+        let slot = match self.motion_slots.entry(path) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let motion = match load_motion(entry.key()) {
+                    Ok(motion) => motion,
+                    Err(error) => {
+                        tracing::warn!(group, path = %entry.key().display(), %error, "failed to load motion");
+                        return false;
+                    }
+                };
+                let slot = self.motion_players.len();
+                self.motion_players.push(MotionPlayer::new_once(motion));
+                entry.insert(slot);
+                slot
+            }
         };
         self.begin_pose_fade();
+        self.motion_players[slot].restart();
         self.player = Some(PlayingMotion {
             group: group.to_owned(),
-            player: MotionPlayer::with_looping(motion, false),
+            slot,
         });
         true
     }
@@ -326,13 +366,13 @@ impl Moc3Adapter {
 
     /// Plays an expression by name.
     pub fn play_expression(&mut self, name: &str) -> bool {
-        let Some(path) = self.expression_paths.get(name).cloned() else {
+        let Some(path) = self.expression_paths.get(name) else {
             tracing::warn!(name, "unknown moc3 expression");
             return false;
         };
         let expression = match self.expression_cache.get(name) {
             Some(expression) => expression.clone(),
-            None => match load_expression(&path) {
+            None => match load_expression(path) {
                 Ok(expression) => {
                     self.expression_cache
                         .insert(name.to_owned(), expression.clone());
@@ -367,10 +407,7 @@ impl Moc3Adapter {
 
     /// Whether the running motion finished (no motion counts as finished).
     pub fn is_motion_finished(&self) -> bool {
-        self.player
-            .as_ref()
-            .map(|playing| playing.player.is_finished())
-            .unwrap_or(true)
+        self.player.is_none()
     }
 
     /// Group currently playing.
@@ -418,9 +455,37 @@ impl Moc3Adapter {
 /// Snapshots the visible pose (parameters and part opacities) for a cross-fade.
 fn begin_pose_fade(transition: &mut PoseTransition, model: &RuntimeModel) {
     let runtime = model.runtime();
-    let parameters = runtime.parameter_values().to_vec();
-    let part_opacities = (0..runtime.part_count())
-        .map(|index| runtime.part_opacity_override_by_index(index))
-        .collect::<Vec<_>>();
-    transition.begin(&parameters, &part_opacities);
+    let part_opacities =
+        (0..runtime.part_count()).map(|index| runtime.part_opacity_override_by_index(index));
+    transition.begin_with_parts(runtime.parameter_values(), part_opacities);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_restarts_the_same_cached_motion_after_switch_and_stop() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/neocari/assets/models/Wanko/Wanko.model3.json");
+        let mut model = Moc3Adapter::load_with_textures(&path, false).unwrap();
+        assert!(model.play_motion("Idle"));
+        let idle = model.player.as_ref().unwrap().slot;
+        let curves = model.motion_players[idle].motion().curves().as_ptr();
+        assert!(model.update(0.1));
+        assert_eq!(model.motion_players[idle].time(), 0.1);
+        assert!(!model.play_motion("Missing"));
+        assert_eq!(model.active_motion_group(), Some("Idle"));
+        assert!(model.play_motion("TapBody"));
+        model.stop_motions();
+        assert!(model.is_motion_finished());
+        assert!(model.play_motion("Idle"));
+        assert_eq!(model.player.as_ref().unwrap().slot, idle);
+        assert_eq!(model.motion_players.len(), 2);
+        assert_eq!(
+            model.motion_players[idle].motion().curves().as_ptr(),
+            curves
+        );
+        assert_eq!(model.motion_players[idle].time(), 0.0);
+    }
 }

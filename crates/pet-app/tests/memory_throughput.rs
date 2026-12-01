@@ -50,7 +50,6 @@ impl ApplicationHandler for Comparison {
                         },
                     ))
                     .unwrap();
-                    let adapter_info = adapter.get_info();
                     let (device, queue) =
                         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                             memory_hints: memory_hints.clone(),
@@ -58,13 +57,7 @@ impl ApplicationHandler for Comparison {
                         }))
                         .unwrap();
 
-                    Arc::new(Gpu {
-                        instance,
-                        adapter,
-                        device,
-                        queue,
-                        adapter_info,
-                    })
+                    Arc::new(Gpu::from_parts(instance, adapter, device, queue))
                 };
                 let mut role =
                     Role::create(event_loop, &entry, &config, &paths, &cache, Some(gpu)).unwrap();

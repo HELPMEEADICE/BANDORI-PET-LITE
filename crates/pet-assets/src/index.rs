@@ -152,12 +152,11 @@ pub enum ModelIndexError {
 /// Scans every `*.zst` under `models_dir`, reusing cached entries.
 pub fn load_or_scan(models_dir: &Path) -> ModelIndex {
     let cache_path = models_dir.join(MODEL_INDEX_FILE);
-    let previous = read_cached_index(&cache_path);
-    let mut cached = if previous.version == INDEX_VERSION {
-        previous.clone()
-    } else {
-        ModelIndex::default()
-    };
+    let mut cached = read_cached_index(&cache_path);
+    let mut changed = cached.version != INDEX_VERSION;
+    if changed {
+        cached = ModelIndex::default();
+    }
     let root = models_dir.parent().unwrap_or(models_dir);
 
     let mut archives_on_disk = BTreeSet::new();
@@ -187,28 +186,21 @@ pub fn load_or_scan(models_dir: &Path) -> ModelIndex {
                     continue;
                 }
                 debug!(archive = %path.display(), "scanning model archive");
-                match scan_archive(&path) {
-                    Ok(scan) => {
-                        cached.archives.insert(
-                            key,
-                            ArchiveEntry {
-                                size,
-                                mtime_ns,
-                                result: Some(scan),
-                            },
-                        );
-                    }
+                let result = match scan_archive(&path) {
+                    Ok(scan) => Some(scan),
                     Err(error) => {
                         warn!(archive = %path.display(), %error, "model archive scan failed");
-                        cached.archives.insert(
-                            key,
-                            ArchiveEntry {
-                                size,
-                                mtime_ns,
-                                result: None,
-                            },
-                        );
+                        None
                     }
+                };
+                let entry = ArchiveEntry {
+                    size,
+                    mtime_ns,
+                    result,
+                };
+                if cached.archives.get(&key) != Some(&entry) {
+                    cached.archives.insert(key, entry);
+                    changed = true;
                 }
             }
         }
@@ -219,10 +211,11 @@ pub fn load_or_scan(models_dir: &Path) -> ModelIndex {
         }
     }
 
+    let count_before_removals = cached.archives.len();
     cached
         .archives
         .retain(|key, _| archives_on_disk.contains(key));
-    if cached != previous {
+    if changed || cached.archives.len() != count_before_removals {
         if let Err(error) = write_index(&cache_path, &cached) {
             warn!(path = %cache_path.display(), %error, "failed to write model index cache");
         }

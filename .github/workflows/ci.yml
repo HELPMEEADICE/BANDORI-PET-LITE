@@ -154,6 +154,8 @@ jobs:
         run: cargo test --workspace --doc --locked
       - name: X11 pointer, monitor and click-through test
         run: xvfb-run -a cargo test -p pet-window --test x11 --locked -- --ignored --test-threads=1
+      - name: Load and swap streamed model textures under X11
+        run: xvfb-run -a cargo test -p pet-app --test streamed_role --locked -- --ignored --test-threads=1
       - name: Two-process startup and shutdown under X11
         shell: bash
         run: |

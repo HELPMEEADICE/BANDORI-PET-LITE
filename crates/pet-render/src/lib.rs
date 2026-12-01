@@ -16,7 +16,8 @@ mod overlay;
 #[cfg(test)]
 mod regression;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use neocari::assets::DecodedTexture;
@@ -76,6 +77,7 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     /// Adapter description for the About page.
     pub adapter_info: wgpu::AdapterInfo,
+    renderers: Mutex<HashMap<wgpu::TextureFormat, Weak<WgpuLive2dRenderer>>>,
 }
 
 impl Gpu {
@@ -158,6 +160,16 @@ impl Gpu {
         }))
         .map_err(|error| RenderError::Device(error.to_string()))?;
 
+        Ok(Self::from_parts(instance, adapter, device, queue))
+    }
+
+    /// Wraps an existing device and queue for use by role windows.
+    pub fn from_parts(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Self {
         let adapter_info = adapter.get_info();
         info!(
             adapter = %adapter_info.name,
@@ -165,13 +177,25 @@ impl Gpu {
             driver = %adapter_info.driver,
             "renderer initialised"
         );
-        Ok(Self {
+        Self {
             instance,
             adapter,
             device,
             queue,
             adapter_info,
-        })
+            renderers: Mutex::default(),
+        }
+    }
+
+    fn renderer(&self, format: wgpu::TextureFormat) -> Arc<WgpuLive2dRenderer> {
+        let mut renderers = self.renderers.lock().unwrap();
+        let entry = renderers.entry(format).or_default();
+        if let Some(renderer) = entry.upgrade() {
+            return renderer;
+        }
+        let renderer = Arc::new(WgpuLive2dRenderer::new(&self.device, format));
+        *entry = Arc::downgrade(&renderer);
+        renderer
     }
 }
 
@@ -345,7 +369,7 @@ pub struct ModelGpu {
     textures: Vec<WgpuTexture>,
     clipping_plan: WgpuClippingPlan,
     clipping: WgpuClippingResources,
-    mask_target: WgpuMaskRenderTarget,
+    mask_target: Option<WgpuMaskRenderTarget>,
     transform: WgpuTransform,
     drawable_count: usize,
 }
@@ -361,19 +385,56 @@ impl ModelGpu {
     ) -> Result<Self, RenderError> {
         let mesh_buffers =
             WgpuMeshBuffers::from_drawables(&gpu.device, meshes).ok_or(RenderError::MeshUpload)?;
-        let mut uploaded = Vec::with_capacity(textures.len());
+        Self::with_textures(gpu, renderer, mesh_buffers, textures, matrix)
+    }
+
+    fn with_textures(
+        gpu: &Gpu,
+        renderer: &WgpuLive2dRenderer,
+        mesh_buffers: WgpuMeshBuffers,
+        textures: &[DecodedTexture],
+        matrix: Matrix44,
+    ) -> Result<Self, RenderError> {
+        let uploaded = textures
+            .iter()
+            .map(|texture| upload_texture(gpu, renderer, texture))
+            .collect::<Result<_, _>>()?;
+        Self::from_buffers(gpu, renderer, mesh_buffers, uploaded, matrix)
+    }
+
+    fn from_stream<E>(
+        gpu: &Gpu,
+        renderer: &WgpuLive2dRenderer,
+        meshes: &[Moc3DrawableMesh],
+        matrix: Matrix44,
+        textures: impl IntoIterator<Item = Result<DecodedTexture, E>>,
+        mut consume: impl FnMut(DecodedTexture),
+    ) -> Result<Self, E>
+    where
+        E: From<RenderError>,
+    {
+        let mesh_buffers =
+            WgpuMeshBuffers::from_drawables(&gpu.device, meshes).ok_or(RenderError::MeshUpload)?;
+        let textures = textures.into_iter();
+        let mut uploaded = Vec::with_capacity(textures.size_hint().0);
         for texture in textures {
-            let uploaded_texture = renderer
-                .create_rgba8_texture(
-                    &gpu.device,
-                    &gpu.queue,
-                    texture.width(),
-                    texture.height(),
-                    texture.rgba(),
-                )
-                .map_err(|error| RenderError::Texture(error.to_string()))?;
-            uploaded.push(uploaded_texture);
+            let texture = texture?;
+            uploaded.push(upload_texture(gpu, renderer, &texture)?);
+            // Start the copy even for a hidden role; staging for this atlas
+            // can retire while the next one is being decoded.
+            gpu.queue.submit([]);
+            consume(texture);
         }
+        Self::from_buffers(gpu, renderer, mesh_buffers, uploaded, matrix).map_err(E::from)
+    }
+
+    fn from_buffers(
+        gpu: &Gpu,
+        renderer: &WgpuLive2dRenderer,
+        mesh_buffers: WgpuMeshBuffers,
+        textures: Vec<WgpuTexture>,
+        matrix: Matrix44,
+    ) -> Result<Self, RenderError> {
         let mut clipping_plan = WgpuClippingPlan::from_mesh_buffers(&mesh_buffers);
         clipping_plan
             .prepare_single_texture_masks(&mesh_buffers)
@@ -381,14 +442,16 @@ impl ModelGpu {
         let clipping = renderer
             .create_clipping_resources(&gpu.device, &clipping_plan)
             .map_err(|error| RenderError::Clipping(format!("{error:?}")))?;
-        let mask_target = renderer
-            .create_mask_render_target(&gpu.device, MASK_TEXTURE_SIZE)
-            .map_err(|error| RenderError::Texture(error.to_string()))?;
+        let mask_target = if clipping.contexts().is_empty() {
+            None
+        } else {
+            Some(create_mask_target(gpu, renderer)?)
+        };
         let transform = renderer.create_transform(&gpu.device, &matrix);
         let drawable_count = mesh_buffers.drawables().len();
         Ok(Self {
             mesh_buffers,
-            textures: uploaded,
+            textures,
             clipping_plan,
             clipping,
             mask_target,
@@ -429,10 +492,8 @@ impl ModelGpu {
     }
 
     /// Updates the model → clip transform.
-    pub fn set_matrix(&mut self, gpu: &Gpu, renderer: &WgpuLive2dRenderer, matrix: Matrix44) {
-        if !self.transform.update_matrix(&gpu.queue, &matrix) {
-            self.transform = renderer.create_transform(&gpu.device, &matrix);
-        }
+    pub fn set_matrix(&mut self, gpu: &Gpu, _renderer: &WgpuLive2dRenderer, matrix: Matrix44) {
+        self.transform.update_matrix(&gpu.queue, &matrix);
     }
 
     fn refresh_clipping(
@@ -443,6 +504,9 @@ impl ModelGpu {
         self.clipping_plan
             .prepare_single_texture_masks(&self.mesh_buffers)
             .map_err(|error| RenderError::Clipping(format!("{error:?}")))?;
+        if self.mask_target.is_none() && !self.clipping_plan.contexts().is_empty() {
+            self.mask_target = Some(create_mask_target(gpu, renderer)?);
+        }
         if !renderer
             .update_clipping_resources(&gpu.queue, &mut self.clipping, &self.clipping_plan)
             .map_err(|error| RenderError::Clipping(format!("{error:?}")))?
@@ -472,10 +536,11 @@ impl ModelGpu {
         if self.clipping.contexts().is_empty() {
             return Ok(());
         }
+        let target = self.mask_target.as_ref().expect("visible clipping atlas");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("bandori-pet.mask_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: self.mask_target.view(),
+                view: target.view(),
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -517,7 +582,7 @@ impl ModelGpu {
                 &self.mesh_buffers,
                 &self.textures,
                 &self.clipping,
-                &self.mask_target,
+                self.mask_target.as_ref().expect("visible clipping atlas"),
                 &self.transform,
             )
         };
@@ -525,6 +590,31 @@ impl ModelGpu {
             .map(|_| ())
             .map_err(|error| RenderError::Draw(error.to_string()))
     }
+}
+
+fn create_mask_target(
+    gpu: &Gpu,
+    renderer: &WgpuLive2dRenderer,
+) -> Result<WgpuMaskRenderTarget, RenderError> {
+    renderer
+        .create_mask_render_target(&gpu.device, MASK_TEXTURE_SIZE)
+        .map_err(|error| RenderError::Texture(error.to_string()))
+}
+
+fn upload_texture(
+    gpu: &Gpu,
+    renderer: &WgpuLive2dRenderer,
+    texture: &DecodedTexture,
+) -> Result<WgpuTexture, RenderError> {
+    renderer
+        .create_rgba8_texture(
+            &gpu.device,
+            &gpu.queue,
+            texture.width(),
+            texture.height(),
+            texture.rgba(),
+        )
+        .map_err(|error| RenderError::Texture(error.to_string()))
 }
 
 /// Renders a single transparent preview without creating a native window.
@@ -538,8 +628,13 @@ pub fn render_preview(
 ) -> Result<Vec<u8>, RenderError> {
     let gpu = Gpu::new(true, None)?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let renderer = WgpuLive2dRenderer::new(&gpu.device, format);
-    let model = ModelGpu::new(&gpu, &renderer, meshes, textures, matrix)?;
+    let renderer = gpu.renderer(format);
+    // A preview is drawn exactly once. Static buffers omit animation snapshots
+    // and can share byte-identical geometry. Large meshes retain the fallback.
+    let mesh_buffers = WgpuMeshBuffers::from_static_drawables(&gpu.device, meshes)
+        .or_else(|| WgpuMeshBuffers::from_drawables(&gpu.device, meshes))
+        .ok_or(RenderError::MeshUpload)?;
+    let model = ModelGpu::with_textures(&gpu, &renderer, mesh_buffers, textures, matrix)?;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bandori-picker.preview"),
         size: wgpu::Extent3d {
@@ -637,6 +732,7 @@ pub fn render_preview(
 }
 
 /// Blit pipeline used for the downscale and opacity pass.
+#[derive(Clone)]
 struct Blit {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -764,6 +860,7 @@ impl Blit {
 
 /// A render-resolution-scaled intermediate target.
 struct Intermediate {
+    blit: Blit,
     view: wgpu::TextureView,
     blit_bind_group: wgpu::BindGroup,
     width: u32,
@@ -776,7 +873,7 @@ impl Intermediate {
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
-        blit: &Blit,
+        blit: Blit,
     ) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("bandori-pet.intermediate"),
@@ -795,6 +892,7 @@ impl Intermediate {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let blit_bind_group = blit.bind_group(device, &view);
         Self {
+            blit,
             view,
             blit_bind_group,
             width: width.max(1),
@@ -809,7 +907,6 @@ fn encode_frame(
     model: &ModelGpu,
     frame_view: &wgpu::TextureView,
     intermediate: Option<&Intermediate>,
-    blit: &Blit,
     overlay: Option<&overlay::FpsOverlay>,
 ) -> Result<(), RenderError> {
     model.draw_masks(encoder, renderer)?;
@@ -856,7 +953,7 @@ fn encode_frame(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&blit.pipeline);
+        pass.set_pipeline(&target.blit.pipeline);
         pass.set_bind_group(0, &target.blit_bind_group, &[]);
         pass.draw(0..3, 0..1);
         if let Some(overlay) = overlay {
@@ -870,11 +967,8 @@ fn encode_frame(
 pub struct SceneRenderer {
     gpu: Arc<Gpu>,
     /// Neocari pipelines for this surface's format.
-    renderer: WgpuLive2dRenderer,
-    /// Surface format the pipelines were built for.
-    format: wgpu::TextureFormat,
+    renderer: Arc<WgpuLive2dRenderer>,
     surface: Surface,
-    blit: Blit,
     intermediate: Option<Intermediate>,
     quality: f32,
     opacity: f32,
@@ -882,11 +976,9 @@ pub struct SceneRenderer {
     fused: bool,
     frames: u64,
     /// FPS counter: pipeline and uploaded strip.
-    overlay: overlay::FpsOverlay,
+    overlay: Option<overlay::FpsOverlay>,
     /// Frame-rate measurement for the counter.
     meter: overlay::FpsMeter,
-    /// Whether the counter is drawn at all.
-    show_fps: bool,
 }
 
 impl SceneRenderer {
@@ -907,37 +999,7 @@ impl SceneRenderer {
         let gpu = Arc::new(gpu);
         let probe_surface = probe_surface.expect("window supplied for surface creation");
         let surface = Surface::from_existing(&gpu, probe_surface, window, vsync)?;
-        let format = surface.format();
-        let renderer = WgpuLive2dRenderer::new(&gpu.device, format);
-        let blit = Blit::new(&gpu.device, surface.format());
-        blit.set_opacity(&gpu.queue, opacity);
-        let overlay = overlay::FpsOverlay::create(&gpu.device, format);
-        let (width, height) = surface.size();
-        let intermediate = needs_intermediate(quality, opacity, surface.alpha_mode()).then(|| {
-            Intermediate::new(
-                &gpu.device,
-                scale_dim(width, quality),
-                scale_dim(height, quality),
-                surface.format(),
-                &blit,
-            )
-        });
-        Ok(Self {
-            gpu,
-            renderer,
-            format,
-            surface,
-            blit,
-            intermediate,
-            quality,
-            opacity,
-            consecutive_failures: 0,
-            fused: false,
-            frames: 0,
-            overlay,
-            meter: overlay::FpsMeter::default(),
-            show_fps: false,
-        })
+        Ok(Self::from_surface(gpu, surface, quality, opacity))
     }
 
     /// Reuses an existing device for an additional role window.
@@ -949,38 +1011,26 @@ impl SceneRenderer {
         opacity: f32,
     ) -> Result<Self, RenderError> {
         let surface = Surface::new(&gpu, window, vsync)?;
-        // Pipelines are format specific; every role builds its own for its surface.
-        let format = surface.format();
-        let renderer = WgpuLive2dRenderer::new(&gpu.device, format);
-        let blit = Blit::new(&gpu.device, format);
-        blit.set_opacity(&gpu.queue, opacity);
-        let overlay = overlay::FpsOverlay::create(&gpu.device, format);
-        let (width, height) = surface.size();
-        let intermediate = needs_intermediate(quality, opacity, surface.alpha_mode()).then(|| {
-            Intermediate::new(
-                &gpu.device,
-                scale_dim(width, quality),
-                scale_dim(height, quality),
-                surface.format(),
-                &blit,
-            )
-        });
-        Ok(Self {
+        Ok(Self::from_surface(gpu, surface, quality, opacity))
+    }
+
+    fn from_surface(gpu: Arc<Gpu>, surface: Surface, quality: f32, opacity: f32) -> Self {
+        let renderer = gpu.renderer(surface.format());
+        let mut scene = Self {
             gpu,
             renderer,
-            format,
             surface,
-            blit,
-            intermediate,
+            intermediate: None,
             quality,
             opacity,
             consecutive_failures: 0,
             fused: false,
             frames: 0,
-            overlay,
+            overlay: None,
             meter: overlay::FpsMeter::default(),
-            show_fps: false,
-        })
+        };
+        scene.resize_intermediate();
+        scene
     }
 
     /// The shared device.
@@ -1000,7 +1050,7 @@ impl SceneRenderer {
 
     /// Surface format the model pipelines were built for.
     pub fn format(&self) -> wgpu::TextureFormat {
-        self.format
+        self.surface.format()
     }
 
     /// Surface size in physical pixels.
@@ -1059,48 +1109,64 @@ impl SceneRenderer {
         {
             return;
         }
+        let blit = self.intermediate.take().map_or_else(
+            || {
+                let blit = Blit::new(&self.gpu.device, self.surface.format());
+                blit.set_opacity(&self.gpu.queue, self.opacity);
+                blit
+            },
+            |target| target.blit,
+        );
         self.intermediate = Some(Intermediate::new(
             &self.gpu.device,
             width,
             height,
             self.surface.format(),
-            &self.blit,
+            blit,
         ));
     }
 
     /// Applies window opacity (multiplied into the blit).
     pub fn set_opacity(&mut self, opacity: f32) {
-        self.opacity = opacity.clamp(0.0, 1.0);
-        self.blit.set_opacity(&self.gpu.queue, self.opacity);
+        let opacity = opacity.clamp(0.0, 1.0);
+        if self.opacity == opacity {
+            return;
+        }
+        self.opacity = opacity;
+        if let Some(target) = &self.intermediate {
+            target.blit.set_opacity(&self.gpu.queue, opacity);
+        }
         self.resize_intermediate();
     }
 
     /// Shows or hides the FPS counter in the window's top-left corner.
     pub fn set_show_fps(&mut self, enabled: bool) {
-        if self.show_fps == enabled {
+        if self.overlay.is_some() == enabled {
             return;
         }
-        self.show_fps = enabled;
         if enabled {
             // Restart the window so the first reading covers frames drawn with
             // the counter enabled instead of the ones before it.
             self.meter.restart(Instant::now());
+            self.overlay = Some(overlay::FpsOverlay::create(
+                &self.gpu.device,
+                self.surface.format(),
+            ));
         } else {
-            self.overlay.clear();
+            self.overlay = None;
         }
     }
 
     /// Counts a presented frame and re-uploads the counter at most twice a second.
     fn tick_show_fps(&mut self) {
-        if !self.show_fps {
+        let Some(overlay) = &mut self.overlay else {
             return;
-        }
+        };
         let Some(fps) = self.meter.record(Instant::now()) else {
             return;
         };
         let scale = overlay_scale(self.surface.dpr());
-        self.overlay
-            .set_text(&self.gpu, &format!("FPS {fps}"), scale);
+        overlay.set_reading(&self.gpu, fps, scale);
     }
 
     /// Resizes the swapchain and the intermediate target.
@@ -1125,6 +1191,21 @@ impl SceneRenderer {
         // Texture uploads also need a submission when the role starts hidden.
         self.gpu.queue.submit([]);
         model
+    }
+
+    /// Uploads owned atlases as they are decoded. After each submission the
+    /// caller can extract hit-test alpha and release the CPU pixels.
+    pub fn upload_model_streaming<E>(
+        &self,
+        meshes: &[Moc3DrawableMesh],
+        matrix: Matrix44,
+        textures: impl IntoIterator<Item = Result<DecodedTexture, E>>,
+        consume: impl FnMut(DecodedTexture),
+    ) -> Result<ModelGpu, E>
+    where
+        E: From<RenderError>,
+    {
+        ModelGpu::from_stream(&self.gpu, &self.renderer, meshes, matrix, textures, consume)
     }
 
     /// Renders one frame, uploading new meshes once a surface frame is available.
@@ -1183,10 +1264,10 @@ impl SceneRenderer {
                 label: Some("bandori-pet.encoder"),
             });
 
-        let show_overlay = self.show_fps && self.overlay.is_ready();
-        if show_overlay {
+        let mut overlay = self.overlay.as_mut().filter(|overlay| overlay.is_ready());
+        if let Some(overlay) = &mut overlay {
             let margin = overlay_margin(self.surface.dpr());
-            self.overlay.prepare(
+            overlay.prepare(
                 &self.gpu.queue,
                 self.surface.size(),
                 (margin, margin),
@@ -1199,8 +1280,7 @@ impl SceneRenderer {
             model,
             &frame_view,
             self.intermediate.as_ref(),
-            &self.blit,
-            show_overlay.then_some(&self.overlay),
+            overlay.as_deref(),
         ) {
             // Retire any queued writes even when this frame cannot be encoded.
             self.gpu.queue.submit([]);

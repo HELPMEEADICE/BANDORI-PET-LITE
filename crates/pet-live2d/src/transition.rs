@@ -73,7 +73,15 @@ impl PoseTransition {
 
     /// Captures `parameters` and `part_opacities` as the pose to blend from.
     pub fn begin(&mut self, parameters: &[f32], part_opacities: &[Option<f32>]) {
-        if self.duration <= 0.0 || (parameters.is_empty() && part_opacities.is_empty()) {
+        self.begin_with_parts(parameters, part_opacities.iter().copied());
+    }
+
+    pub(crate) fn begin_with_parts(
+        &mut self,
+        parameters: &[f32],
+        part_opacities: impl ExactSizeIterator<Item = Option<f32>>,
+    ) {
+        if self.duration <= 0.0 || (parameters.is_empty() && part_opacities.len() == 0) {
             self.cancel();
             return;
         }
@@ -81,7 +89,7 @@ impl PoseTransition {
         self.from_parameters.clear();
         self.from_parameters.extend_from_slice(parameters);
         self.from_part_opacities.clear();
-        self.from_part_opacities.extend_from_slice(part_opacities);
+        self.from_part_opacities.extend(part_opacities);
         self.active = true;
     }
 

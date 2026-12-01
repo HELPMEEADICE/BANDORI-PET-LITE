@@ -249,7 +249,18 @@ impl RoleBehavior {
     /// Per-frame tick: head tracking, ambient motions, window displacement.
     pub fn tick(&mut self, ctx: &BehaviorContext<'_>, base_position: (i32, i32)) -> Vec<Command> {
         let mut commands = Vec::new();
+        self.tick_into(ctx, base_position, &mut commands);
+        commands
+    }
 
+    /// Writes this frame's commands into a reusable buffer.
+    pub fn tick_into(
+        &mut self,
+        ctx: &BehaviorContext<'_>,
+        base_position: (i32, i32),
+        commands: &mut Vec<Command>,
+    ) {
+        commands.clear();
         // 1. Head tracking / mutual gaze.
         if let Some((x, y)) = self.compute_drag(ctx) {
             commands.push(Command::SetDrag(x, y));
@@ -315,8 +326,6 @@ impl RoleBehavior {
                 commands.push(Command::MoveWindow(base_position.0, base_position.1));
             }
         }
-
-        commands
     }
 
     /// Plays a random non-idle motion (radial menu "动作").
@@ -482,6 +491,25 @@ mod tests {
                 .any(|command| matches!(command, Command::SetDrag(_, _))),
             "{commands:?}"
         );
+    }
+
+    #[test]
+    fn reused_command_buffer_only_contains_the_current_roles_actions() {
+        let mut tracking = RoleBehavior::new(1);
+        tracking.set_config(RoleBehaviorConfig {
+            head_tracking: true,
+            ..RoleBehaviorConfig::default()
+        });
+        let mut quiet = RoleBehavior::new(2);
+        let mut frame = ctx(1.0, &[], &[]);
+        frame.cursor_local = Some((380.0, 40.0));
+        let mut commands = Vec::new();
+        tracking.tick_into(&frame, (0, 0), &mut commands);
+        assert!(matches!(commands.as_slice(), [Command::SetDrag(_, _)]));
+        let capacity = commands.capacity();
+        quiet.tick_into(&frame, (0, 0), &mut commands);
+        assert!(commands.is_empty());
+        assert_eq!(commands.capacity(), capacity);
     }
 
     fn played_motions(commands: &[Command]) -> Vec<String> {

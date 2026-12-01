@@ -28,13 +28,15 @@ pub struct AlphaTexture {
 }
 
 const ALPHA_TILE: usize = 16;
-const MIXED_TILE: u32 = 1 << 31;
+const RAW_TILE: u32 = 1 << 31;
+const PACKED_BASE: u32 = 256;
+const SUB_TILE: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AlphaStorage {
     Dense(Box<[u8]>),
-    // Uniform tiles store their exact alpha in the table. Mixed tiles point to
-    // 256 original bytes. Sampling needs no decompression or temporary buffer.
+    // Uniform tiles store their alpha inline. Mixed tiles point to raw pixels
+    // or sixteen 4x4 blocks (one byte for a constant block, sixteen otherwise).
     Tiled { tiles: Box<[u32]>, mixed: Box<[u8]> },
 }
 
@@ -67,12 +69,24 @@ impl AlphaTexture {
             AlphaStorage::Tiled { tiles, mixed } => {
                 let columns = (self.width as usize).div_ceil(ALPHA_TILE);
                 let tile = tiles[(y / ALPHA_TILE) * columns + x / ALPHA_TILE];
-                if tile & MIXED_TILE == 0 {
+                if tile < PACKED_BASE {
                     tile as u8
-                } else {
-                    mixed[(tile & !MIXED_TILE) as usize
+                } else if tile & RAW_TILE != 0 {
+                    mixed[(tile & !RAW_TILE) as usize
                         + (y % ALPHA_TILE) * ALPHA_TILE
                         + x % ALPHA_TILE]
+                } else {
+                    let start = (tile - PACKED_BASE) as usize;
+                    let mask = u16::from_le_bytes([mixed[start], mixed[start + 1]]);
+                    let block = (y % ALPHA_TILE / SUB_TILE) * 4 + x % ALPHA_TILE / SUB_TILE;
+                    let bit = 1u16 << block;
+                    let preceding_raw = (mask & (bit - 1)).count_ones() as usize;
+                    let offset = start + 2 + block + 15 * preceding_raw;
+                    if mask & bit == 0 {
+                        mixed[offset]
+                    } else {
+                        mixed[offset + (y % SUB_TILE) * SUB_TILE + x % SUB_TILE]
+                    }
                 }
             }
         }
@@ -92,7 +106,7 @@ impl AlphaStorage {
         // Retain the original fallback for empty/malformed inputs. No texture
         // ever uses more storage than its dense alpha channel.
         if pixels == 0
-            || pixels >= MIXED_TILE as usize
+            || pixels >= (RAW_TILE - PACKED_BASE) as usize
             || pixels != rgba.len() / 4
             || table_bytes >= pixels
         {
@@ -110,18 +124,18 @@ impl AlphaStorage {
                 if uniform {
                     tiles.push(u32::from(first));
                 } else {
-                    if table_bytes + mixed.len() + ALPHA_TILE * ALPHA_TILE >= pixels {
-                        return dense();
-                    }
-                    tiles.push(MIXED_TILE | mixed.len() as u32);
-                    for y in top..top + ALPHA_TILE {
-                        for x in left..left + ALPHA_TILE {
-                            mixed.push(if y < bottom && x < right {
-                                rgba[(y * width + x) * 4 + 3]
-                            } else {
-                                first
-                            });
+                    let mut tile = [first; ALPHA_TILE * ALPHA_TILE];
+                    for (dy, y) in (top..bottom).enumerate() {
+                        let row = &rgba[(y * width + left) * 4..(y * width + right) * 4];
+                        for (dx, pixel) in row.chunks_exact(4).enumerate() {
+                            tile[dy * ALPHA_TILE + dx] = pixel[3];
                         }
+                    }
+                    tiles.push(store_mixed_tile(&tile, &mut mixed));
+                    if table_bytes + mixed.len() >= pixels {
+                        drop(mixed);
+                        drop(tiles);
+                        return dense();
                     }
                 }
             }
@@ -130,6 +144,39 @@ impl AlphaStorage {
             tiles: tiles.into_boxed_slice(),
             mixed: mixed.into_boxed_slice(),
         }
+    }
+}
+
+fn store_mixed_tile(tile: &[u8; ALPHA_TILE * ALPHA_TILE], data: &mut Vec<u8>) -> u32 {
+    let start = data.len() as u32;
+    let mut packed = [0; 2 + ALPHA_TILE * ALPHA_TILE];
+    let mut end = 2;
+    let mut mask = 0u16;
+    for block in 0..16 {
+        let origin = (block / 4) * SUB_TILE * ALPHA_TILE + (block % 4) * SUB_TILE;
+        let first = tile[origin];
+        let rows = (0..SUB_TILE).map(|y| {
+            let i = origin + y * ALPHA_TILE;
+            &tile[i..i + SUB_TILE]
+        });
+        if rows.clone().all(|row| row == [first; SUB_TILE].as_slice()) {
+            packed[end] = first;
+            end += 1;
+        } else {
+            mask |= 1 << block;
+            for row in rows {
+                packed[end..end + SUB_TILE].copy_from_slice(row);
+                end += SUB_TILE;
+            }
+        }
+    }
+    if end >= tile.len() {
+        data.extend_from_slice(tile);
+        RAW_TILE | start
+    } else {
+        packed[..2].copy_from_slice(&mask.to_le_bytes());
+        data.extend_from_slice(&packed[..end]);
+        PACKED_BASE + start
     }
 }
 
@@ -576,6 +623,33 @@ mod tests {
                 AlphaTexture::from(DecodedTexture::new(32, 32, [1, 2, 3, alpha].repeat(1024)));
             assert_eq!(texture.byte_len(), 4 * 4);
             assert_eq!(texture.alpha_at(31, 31), alpha);
+        }
+    }
+
+    #[test]
+    fn mixed_tile_layouts_preserve_full_resolution_alpha() {
+        let rgba = (0..16)
+            .flat_map(|y| {
+                (0..64).flat_map(move |x| {
+                    let block = (y / 4) * 4 + (x % 16 / 4);
+                    let value = match x / 16 {
+                        0 => 137,
+                        1 => (x + y) as u8,
+                        2 if block == 0 || block == 15 => (x + y) as u8,
+                        _ => block as u8,
+                    };
+                    [0, 0, 0, value]
+                })
+            })
+            .collect();
+        let source = DecodedTexture::new(64, 16, rgba);
+        let texture = AlphaTexture::from_texture(&source);
+        // Table, raw tile, two mixed 4x4 blocks, and all constant 4x4 blocks.
+        assert_eq!(texture.byte_len(), 16 + 256 + (2 + 14 + 2 * 16) + (2 + 16));
+        for y in 0..16 {
+            for x in 0..64 {
+                assert_eq!(texture.alpha_at(x, y), source.rgba()[(y * 64 + x) * 4 + 3]);
+            }
         }
     }
 

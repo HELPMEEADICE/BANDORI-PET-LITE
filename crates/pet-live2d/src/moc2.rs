@@ -6,7 +6,9 @@
 
 use std::path::Path;
 
-use neocari::assets::{load_moc2_runtime, DecodedTexture, Moc2RuntimeModel};
+use neocari::assets::{
+    load_moc2_runtime, load_moc2_runtime_without_textures, DecodedTexture, Moc2RuntimeModel,
+};
 use neocari::moc3::Moc3DrawableMesh;
 use pet_config::ModelFormat;
 
@@ -27,7 +29,19 @@ pub struct Moc2Adapter {
 impl Moc2Adapter {
     /// Loads `model.json` (Cubism 2.1 settings) and its `.moc` + textures.
     pub fn load(model_path: &Path) -> Result<Self, Live2dError> {
-        let model = load_moc2_runtime(model_path).map_err(|source| Live2dError::Load {
+        Self::load_with_textures(model_path, true)
+    }
+
+    pub(crate) fn load_with_textures(
+        model_path: &Path,
+        decode_textures: bool,
+    ) -> Result<Self, Live2dError> {
+        let model = if decode_textures {
+            load_moc2_runtime(model_path)
+        } else {
+            load_moc2_runtime_without_textures(model_path)
+        }
+        .map_err(|source| Live2dError::Load {
             path: model_path.display().to_string(),
             source,
         })?;
@@ -39,7 +53,7 @@ impl Moc2Adapter {
             format: ModelFormat::Moc,
             motion_groups,
             expression_names,
-            texture_count: model.textures().len(),
+            texture_count: model.settings().texture_files().len(),
             canvas_width: canvas.width() as f32,
             canvas_height: canvas.height() as f32,
         };
