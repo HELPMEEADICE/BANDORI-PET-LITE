@@ -5,6 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use neocari::assets::DecodedTexture;
+use neocari::core::Matrix44;
+use neocari::moc3::{Moc3DrawableMesh, Moc3DrawableVertex};
 use pet_app::role::{Role, RoleError};
 use pet_assets::ModelCache;
 use pet_config::{Config, ModelEntry, ModelFormat, Paths};
@@ -99,11 +102,55 @@ impl ApplicationHandler for Scenario {
         assert_eq!(role.textures[1], expected_extra);
         role.advance_model(1.0 / 60.0);
         assert!(role.render());
+        check_degenerate_pose_retries(&mut role.renderer);
         self.completed = true;
         event_loop.exit();
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+}
+
+fn check_degenerate_pose_retries(renderer: &mut pet_render::SceneRenderer) {
+    let triangle = |width, masks: Vec<i32>| {
+        Moc3DrawableMesh::from_parts(
+            0,
+            0,
+            1.0,
+            masks.len() as f32,
+            vec![
+                Moc3DrawableVertex::new([0.0, 0.0], [0.0, 0.0]),
+                Moc3DrawableVertex::new([width, 0.0], [1.0, 0.0]),
+                Moc3DrawableVertex::new([0.0, 0.5], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+            masks,
+        )
+    };
+    let valid = [triangle(0.5, vec![]), triangle(0.5, vec![0])];
+    let degenerate = [triangle(0.5, vec![]), triangle(0.0, vec![0])];
+    let mut model = renderer
+        .upload_model(
+            &valid,
+            &[DecodedTexture::new(1, 1, vec![255; 4])],
+            Matrix44::identity(),
+        )
+        .unwrap();
+    let first_frame = renderer.frames();
+    // A width-zero clipped drawable cannot refresh its mask matrix, but the
+    // prior layout still draws. Present through the fuse threshold, then recover.
+    for _ in 0..pet_render::FAILURE_FUSE {
+        assert!(!renderer
+            .render_with_mesh_status(&mut model, Some(&degenerate))
+            .unwrap());
+    }
+    assert_eq!(
+        renderer.frames() - first_frame,
+        u64::from(pet_render::FAILURE_FUSE)
+    );
+    assert!(!renderer.is_fused());
+    assert!(renderer
+        .render_with_mesh_status(&mut model, Some(&valid))
+        .unwrap());
 }
 
 #[test]

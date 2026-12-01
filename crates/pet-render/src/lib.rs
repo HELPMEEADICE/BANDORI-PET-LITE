@@ -1219,12 +1219,22 @@ impl SceneRenderer {
         model: &mut ModelGpu,
         meshes: Option<&[Moc3DrawableMesh]>,
     ) -> Result<(), RenderError> {
+        self.render_with_mesh_status(model, meshes).map(|_| ())
+    }
+
+    /// Renders a frame and reports whether its requested mesh update succeeded.
+    /// A temporary mesh failure can still present with the available resources.
+    pub fn render_with_mesh_status(
+        &mut self,
+        model: &mut ModelGpu,
+        meshes: Option<&[Moc3DrawableMesh]>,
+    ) -> Result<bool, RenderError> {
         if self.fused {
-            return Ok(());
+            return Ok(false);
         }
         let result = self.render_inner(model, meshes);
         match &result {
-            Ok(()) => {
+            Ok(_) => {
                 self.consecutive_failures = 0;
                 self.frames += 1;
                 self.tick_show_fps();
@@ -1250,7 +1260,7 @@ impl SceneRenderer {
         &mut self,
         model: &mut ModelGpu,
         meshes: Option<&[Moc3DrawableMesh]>,
-    ) -> Result<(), RenderError> {
+    ) -> Result<bool, RenderError> {
         let frame = self.surface.acquire()?;
         // Queue writes retain staging memory until submit. Failed acquisitions
         // and hidden windows must not enqueue a stream of unsubmitted uploads.
@@ -1258,9 +1268,8 @@ impl SceneRenderer {
             Some(meshes) => model.update_meshes(&self.gpu, &self.renderer, meshes),
             None => model.refresh_clipping_if_dirty(&self.gpu, &self.renderer),
         };
-        if let Err(error) = updated {
-            self.gpu.queue.submit([]);
-            return Err(error);
+        if let Err(error) = &updated {
+            warn!(%error, "mesh upload failed");
         }
         let frame_view = frame
             .texture
@@ -1297,7 +1306,7 @@ impl SceneRenderer {
 
         self.gpu.queue.submit([encoder.finish()]);
         self.gpu.queue.present(frame);
-        Ok(())
+        Ok(updated.is_ok())
     }
 
     /// Intermediate target size (for the quality indicator).

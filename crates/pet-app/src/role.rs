@@ -559,9 +559,12 @@ impl Role {
             return false;
         }
         let meshes = self.meshes_dirty.then(|| self.model.meshes());
-        match self.renderer.render(&mut self.model_gpu, meshes) {
-            Ok(()) => {
-                self.meshes_dirty = false;
+        match self
+            .renderer
+            .render_with_mesh_status(&mut self.model_gpu, meshes)
+        {
+            Ok(meshes_current) => {
+                self.meshes_dirty = !meshes_current;
                 if !self.first_frame_done {
                     self.first_frame_done = true;
                     self.sync_visibility();

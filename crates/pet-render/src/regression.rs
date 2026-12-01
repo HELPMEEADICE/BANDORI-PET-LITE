@@ -385,28 +385,35 @@ fn gpu_render_regressions() {
                 .unwrap();
                 assert_eq!(harness.pixels(&preview, 1.0, 1.0, true, false), actual);
             }
-            // Installing invalid masks can fail after the new mesh buffers
-            // have been accepted. Retrying that same pose must still fail;
-            // correcting the mask must restore the original pixels.
+            // The single atlas holds 36 distinct clipping groups. The 37th
+            // valid group makes layout fail after the meshes are uploaded.
             let expected = harness.pixels(&model, 1.0, 1.0, false, false);
-            let make_pose = |mask| {
-                vec![
-                    quad(0, 0, 0.5, 0.0, 0.0, vec![]),
-                    quad(1, 0, 0.8, 1.0, 0.0, vec![mask]),
-                ]
-            };
-            let invalid = make_pose(-1);
+            let mask_count = 37;
+            let mut overflowing = Vec::new();
+            for mask in 0..mask_count {
+                overflowing.push(quad(0, 0, 0.5, mask as f32, 0.0, vec![]));
+            }
+            for mask in 0..mask_count {
+                overflowing.push(quad(1, 0, 0.8, (mask_count + mask) as f32, 0.0, vec![mask]));
+            }
             for _ in 0..2 {
-                assert!(matches!(
-                    model.update_meshes(&gpu, &harness.renderer, &invalid),
-                    Err(RenderError::Clipping(_))
-                ));
+                let error = model
+                    .update_meshes(&gpu, &harness.renderer, &overflowing)
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, RenderError::Clipping(reason) if reason.contains("TooManyMasksForSingleTexture")),
+                    "{error}"
+                );
             }
             assert!(model
                 .refresh_clipping_if_dirty(&gpu, &harness.renderer)
                 .is_err());
+            let valid = [
+                quad(0, 0, 0.5, 0.0, 0.0, vec![]),
+                quad(1, 0, 0.8, 1.0, 0.0, vec![0]),
+            ];
             model
-                .update_meshes(&gpu, &harness.renderer, &make_pose(0))
+                .update_meshes(&gpu, &harness.renderer, &valid)
                 .unwrap();
             assert_eq!(harness.pixels(&model, 1.0, 1.0, false, false), expected);
         }
