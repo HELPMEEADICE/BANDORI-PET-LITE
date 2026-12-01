@@ -202,6 +202,10 @@ impl Moc3Adapter {
 
     /// Advances one frame (see the module docs for the exact order).
     pub fn update(&mut self, delta_seconds: f32) -> bool {
+        self.update_meshes_changed(delta_seconds).is_some()
+    }
+
+    pub(crate) fn update_meshes_changed(&mut self, delta_seconds: f32) -> Option<bool> {
         let delta = delta_seconds.clamp(0.0, 0.25);
         let blink = self.blink.tick(delta);
 
@@ -289,17 +293,17 @@ impl Moc3Adapter {
         runtime.apply_physics(delta);
         runtime.apply_pose(delta);
 
-        if runtime.update_meshes().is_none() {
+        let Some(changed) = runtime.update_meshes_if_needed() else {
             tracing::warn!("moc3 mesh rebuild failed");
-            return false;
-        }
+            return None;
+        };
 
         // A clip that ended on its own keeps its final pose for this frame; start
         // the fade from there so dropping the player cannot snap to the default.
         if motion_ended {
             begin_pose_fade(transition, model);
         }
-        true
+        Some(changed)
     }
 
     /// Plays the first motion of a group.

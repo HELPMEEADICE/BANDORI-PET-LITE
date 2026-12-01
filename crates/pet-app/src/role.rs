@@ -526,11 +526,12 @@ impl Role {
             return;
         }
         self.deferred_model_seconds = 0.0;
-        if !self.model.update(elapsed) {
-            warn!("model update failed");
-            return;
+        match self.model.update_meshes_changed(elapsed) {
+            // A previous pose may still await upload, e.g. after a hidden or
+            // dropped frame. An unchanged CPU pose cannot clear that work.
+            Some(changed) => self.meshes_dirty |= changed,
+            None => warn!("model update failed"),
         }
-        self.meshes_dirty = true;
     }
 
     fn wants_frame(&self) -> bool {

@@ -32,7 +32,7 @@ impl ApplicationHandler for Scenario {
         archive.append_dir_all("Wanko", source).unwrap();
         archive.into_inner().unwrap().finish().unwrap();
 
-        let cache = ModelCache::new(paths.cache(), paths.models());
+        let cache = ModelCache::new(dir.path().join("cache"), paths.models());
         let entry = ModelEntry::new(
             "Wanko",
             "original",

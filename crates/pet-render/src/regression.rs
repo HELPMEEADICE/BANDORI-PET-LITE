@@ -385,6 +385,30 @@ fn gpu_render_regressions() {
                 .unwrap();
                 assert_eq!(harness.pixels(&preview, 1.0, 1.0, true, false), actual);
             }
+            // Installing invalid masks can fail after the new mesh buffers
+            // have been accepted. Retrying that same pose must still fail;
+            // correcting the mask must restore the original pixels.
+            let expected = harness.pixels(&model, 1.0, 1.0, false, false);
+            let make_pose = |mask| {
+                vec![
+                    quad(0, 0, 0.5, 0.0, 0.0, vec![]),
+                    quad(1, 0, 0.8, 1.0, 0.0, vec![mask]),
+                ]
+            };
+            let invalid = make_pose(-1);
+            for _ in 0..2 {
+                assert!(matches!(
+                    model.update_meshes(&gpu, &harness.renderer, &invalid),
+                    Err(RenderError::Clipping(_))
+                ));
+            }
+            assert!(model
+                .refresh_clipping_if_dirty(&gpu, &harness.renderer)
+                .is_err());
+            model
+                .update_meshes(&gpu, &harness.renderer, &make_pose(0))
+                .unwrap();
+            assert_eq!(harness.pixels(&model, 1.0, 1.0, false, false), expected);
         }
     }
 }

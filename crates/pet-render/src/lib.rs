@@ -369,6 +369,7 @@ pub struct ModelGpu {
     textures: Vec<WgpuTexture>,
     clipping_plan: WgpuClippingPlan,
     clipping: WgpuClippingResources,
+    clipping_dirty: bool,
     mask_target: Option<WgpuMaskRenderTarget>,
     transform: WgpuTransform,
     drawable_count: usize,
@@ -454,6 +455,7 @@ impl ModelGpu {
             textures,
             clipping_plan,
             clipping,
+            clipping_dirty: false,
             mask_target,
             transform,
             drawable_count,
@@ -474,21 +476,18 @@ impl ModelGpu {
                     // membership even when geometry and mask ids stay fixed.
                     self.clipping_plan = WgpuClippingPlan::from_mesh_buffers(&self.mesh_buffers);
                 }
-                if update.visibility_changed()
-                    || (update.bounds_changed() && !self.clipping_plan.contexts().is_empty())
-                {
-                    self.refresh_clipping(gpu, renderer)?;
-                }
-                Ok(())
+                self.clipping_dirty |= update.visibility_changed()
+                    || (update.bounds_changed() && !self.clipping_plan.contexts().is_empty());
             }
             Err(_) => {
                 self.mesh_buffers = WgpuMeshBuffers::from_drawables(&gpu.device, meshes)
                     .ok_or(RenderError::MeshUpload)?;
                 self.drawable_count = self.mesh_buffers.drawables().len();
                 self.clipping_plan = WgpuClippingPlan::from_mesh_buffers(&self.mesh_buffers);
-                self.refresh_clipping(gpu, renderer)
+                self.clipping_dirty = true;
             }
         }
+        self.refresh_clipping_if_dirty(gpu, renderer)
     }
 
     /// Updates the model → clip transform.
@@ -496,11 +495,14 @@ impl ModelGpu {
         self.transform.update_matrix(&gpu.queue, &matrix);
     }
 
-    fn refresh_clipping(
+    fn refresh_clipping_if_dirty(
         &mut self,
         gpu: &Gpu,
         renderer: &WgpuLive2dRenderer,
     ) -> Result<(), RenderError> {
+        if !self.clipping_dirty {
+            return Ok(());
+        }
         self.clipping_plan
             .prepare_single_texture_masks(&self.mesh_buffers)
             .map_err(|error| RenderError::Clipping(format!("{error:?}")))?;
@@ -515,6 +517,9 @@ impl ModelGpu {
                 .create_clipping_resources(&gpu.device, &self.clipping_plan)
                 .map_err(|error| RenderError::Clipping(format!("{error:?}")))?;
         }
+        // Mesh buffers already contain the new pose. A failed refresh must
+        // still be retried when the next frame has byte-identical geometry.
+        self.clipping_dirty = false;
         Ok(())
     }
 
@@ -1249,10 +1254,13 @@ impl SceneRenderer {
         let frame = self.surface.acquire()?;
         // Queue writes retain staging memory until submit. Failed acquisitions
         // and hidden windows must not enqueue a stream of unsubmitted uploads.
-        if let Some(meshes) = meshes {
-            if let Err(error) = model.update_meshes(&self.gpu, &self.renderer, meshes) {
-                warn!(%error, "mesh upload failed");
-            }
+        let updated = match meshes {
+            Some(meshes) => model.update_meshes(&self.gpu, &self.renderer, meshes),
+            None => model.refresh_clipping_if_dirty(&self.gpu, &self.renderer),
+        };
+        if let Err(error) = updated {
+            self.gpu.queue.submit([]);
+            return Err(error);
         }
         let frame_view = frame
             .texture

@@ -183,9 +183,15 @@ impl ModelHandle {
 
     /// Advances the model by `delta_seconds`; `false` means the mesh rebuild failed.
     pub fn update(&mut self, delta_seconds: f32) -> bool {
+        self.update_meshes_changed(delta_seconds).is_some()
+    }
+
+    /// Advances animation and returns whether the renderer needs to refresh its
+    /// meshes. Cubism 2 always requests a refresh. `None` means evaluation failed.
+    pub fn update_meshes_changed(&mut self, delta_seconds: f32) -> Option<bool> {
         match self {
-            ModelHandle::Moc2(adapter) => adapter.update(delta_seconds),
-            ModelHandle::Moc3(adapter) => adapter.update(delta_seconds),
+            ModelHandle::Moc2(adapter) => adapter.update(delta_seconds).then_some(true),
+            ModelHandle::Moc3(adapter) => adapter.update_meshes_changed(delta_seconds),
         }
     }
 
@@ -311,6 +317,21 @@ impl ModelHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_moc3_pose_reuses_meshes_until_tracking_moves() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/neocari/assets/models/Haru/Haru.model3.json");
+        let mut model = ModelHandle::load_without_textures(&path).unwrap();
+        assert!(model.update(0.0));
+        assert_eq!(model.update_meshes_changed(0.0), Some(false));
+        let initial = model.meshes().to_vec();
+        model.set_drag(0.75, -0.5);
+        assert_eq!(model.update_meshes_changed(0.0), Some(true));
+        assert!(model.meshes() != initial);
+        assert_eq!(model.update_meshes_changed(0.0), Some(false));
+        assert!(model.update(0.0));
+    }
 
     #[test]
     fn streamed_atlases_match_all_eager_pixels_in_manifest_order() {
