@@ -41,9 +41,7 @@ pet-ui = { path = "crates/pet-ui" }
 pet-util = { path = "crates/pet-util" }
 
 # Live2D runtime: Cubism 2 `.moc` + Cubism 3/4/5 `.moc3`, pure Rust, GPL-3.0-only.
-# `upstream/Neocari` is https://github.com/HELPMEEADICE/Neocari @ ba9de37, vendored
-# so the workspace builds offline and so local additions stay reviewable
-# (see vendor/neocari/PATCHES.md).
+# The vendor/neocari Git submodule pins the runtime revision used by the workspace.
 neocari = { path = "vendor/neocari", features = ["wgpu"], default-features = false }
 
 wgpu = "30"
