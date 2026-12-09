@@ -114,7 +114,7 @@ impl<'a> Harness<'a> {
             reference_mask_target: create_mask_target(gpu, &renderer).unwrap(),
             renderer,
             format,
-            blit: Blit::new(&gpu.device, format),
+            blit: Blit::new(gpu, format),
             overlay,
         }
     }
@@ -151,7 +151,7 @@ impl<'a> Harness<'a> {
             || needs_intermediate(quality, opacity, wgpu::CompositeAlphaMode::PreMultiplied))
         .then(|| {
             Intermediate::new(
-                &gpu.device,
+                gpu,
                 scale_dim(SIZE, quality),
                 scale_dim(SIZE, quality),
                 self.format,
@@ -201,7 +201,7 @@ impl<'a> Harness<'a> {
                     &view,
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 );
-                pass.set_pipeline(&self.blit.pipeline);
+                pass.set_pipeline(&self.blit.shared.pipeline);
                 pass.set_bind_group(0, &target.blit_bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -428,6 +428,14 @@ fn gpu_render_regressions() {
 fn gpu_render_regressions_reuse_masks_and_stream_png_pixels() {
     let (gpu, _) = Gpu::create_on_backends(false, None, wgpu::Backends::VULKAN).unwrap();
     let mut harness = Harness::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let first = Intermediate::new(&gpu, 96, 96, harness.format, harness.blit.clone());
+    let other_blit = Blit::new(&gpu, harness.format);
+    let second = Intermediate::new(&gpu, 96, 96, harness.format, other_blit.clone());
+    let resized = Intermediate::new(&gpu, 96, 95, harness.format, other_blit);
+    assert!(Arc::ptr_eq(&first.view, &second.view));
+    assert!(!Arc::ptr_eq(&first.view, &resized.view));
+    assert!(Arc::ptr_eq(&first.blit.shared, &second.blit.shared));
+    assert_ne!(first.blit.opacity, second.blit.opacity);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../vendor/neocari/assets/models/Wanko/Wanko.1024/texture_00.png");
     let decoded = DecodedTexture::load(&path).unwrap();

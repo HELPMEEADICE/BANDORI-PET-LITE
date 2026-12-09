@@ -79,6 +79,8 @@ pub struct Gpu {
     /// Adapter description for the About page.
     pub adapter_info: wgpu::AdapterInfo,
     renderers: Mutex<HashMap<wgpu::TextureFormat, Weak<WgpuLive2dRenderer>>>,
+    blit_pipelines: Mutex<HashMap<wgpu::TextureFormat, Weak<BlitPipeline>>>,
+    intermediate_views: Mutex<HashMap<IntermediateKey, Weak<wgpu::TextureView>>>,
 }
 
 impl Gpu {
@@ -185,6 +187,8 @@ impl Gpu {
             queue,
             adapter_info,
             renderers: Mutex::default(),
+            blit_pipelines: Mutex::default(),
+            intermediate_views: Mutex::default(),
         }
     }
 
@@ -197,6 +201,45 @@ impl Gpu {
         let renderer = Arc::new(WgpuLive2dRenderer::new(&self.device, format));
         *entry = Arc::downgrade(&renderer);
         renderer
+    }
+
+    fn blit_pipeline(&self, format: wgpu::TextureFormat) -> Arc<BlitPipeline> {
+        let mut pipelines = self.blit_pipelines.lock().unwrap();
+        let entry = pipelines.entry(format).or_default();
+        if let Some(pipeline) = entry.upgrade() {
+            return pipeline;
+        }
+        let pipeline = Arc::new(BlitPipeline::new(&self.device, format));
+        *entry = Arc::downgrade(&pipeline);
+        pipeline
+    }
+
+    fn intermediate_view(&self, key: IntermediateKey) -> Arc<wgpu::TextureView> {
+        // A frame clears and composites the target within one command buffer.
+        // Every role submits to this queue, so their uses cannot interleave.
+        let mut views = self.intermediate_views.lock().unwrap();
+        if let Some(view) = views.get(&key).and_then(Weak::upgrade) {
+            return view;
+        }
+        // The cache owns no GPU texture and discards old resize keys.
+        views.retain(|_, view| view.strong_count() != 0);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bandori-pet.intermediate"),
+            size: wgpu::Extent3d {
+                width: key.width,
+                height: key.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: key.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        views.insert(key, Arc::downgrade(&view));
+        view
     }
 }
 
@@ -804,16 +847,14 @@ fn render_preview_with(
     Ok(pixels)
 }
 
-/// Blit pipeline used for the downscale and opacity pass.
-#[derive(Clone)]
-struct Blit {
+/// Device-wide pipeline for the downscale and opacity pass.
+struct BlitPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    opacity: wgpu::Buffer,
 }
 
-impl Blit {
+impl BlitPipeline {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("bandori-pet.blit"),
@@ -886,16 +927,30 @@ impl Blit {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let opacity = device.create_buffer(&wgpu::BufferDescriptor {
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Blit {
+    shared: Arc<BlitPipeline>,
+    opacity: wgpu::Buffer,
+}
+
+impl Blit {
+    fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
+        let opacity = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bandori-pet.blit.opacity"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         Self {
-            pipeline,
-            bind_group_layout,
-            sampler,
+            shared: gpu.blit_pipeline(format),
             opacity,
         }
     }
@@ -912,7 +967,7 @@ impl Blit {
     fn bind_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bandori-pet.blit.bind_group"),
-            layout: &self.bind_group_layout,
+            layout: &self.shared.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -920,7 +975,7 @@ impl Blit {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.shared.sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -931,39 +986,30 @@ impl Blit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IntermediateKey {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+}
+
 /// A render-resolution-scaled intermediate target.
 struct Intermediate {
     blit: Blit,
-    view: wgpu::TextureView,
+    view: Arc<wgpu::TextureView>,
     blit_bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
 }
 
 impl Intermediate {
-    fn new(
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        format: wgpu::TextureFormat,
-        blit: Blit,
-    ) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("bandori-pet.intermediate"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+    fn new(gpu: &Gpu, width: u32, height: u32, format: wgpu::TextureFormat, blit: Blit) -> Self {
+        let view = gpu.intermediate_view(IntermediateKey {
+            width: width.max(1),
+            height: height.max(1),
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let blit_bind_group = blit.bind_group(device, &view);
+        let blit_bind_group = blit.bind_group(&gpu.device, &view);
         Self {
             blit,
             view,
@@ -1028,7 +1074,7 @@ fn encode_frame(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&target.blit.pipeline);
+        pass.set_pipeline(&target.blit.shared.pipeline);
         pass.set_bind_group(0, &target.blit_bind_group, &[]);
         pass.draw(0..3, 0..1);
         if let Some(overlay) = overlay {
@@ -1186,14 +1232,14 @@ impl SceneRenderer {
         }
         let blit = self.intermediate.take().map_or_else(
             || {
-                let blit = Blit::new(&self.gpu.device, self.surface.format());
+                let blit = Blit::new(&self.gpu, self.surface.format());
                 blit.set_opacity(&self.gpu.queue, self.opacity);
                 blit
             },
             |target| target.blit,
         );
         self.intermediate = Some(Intermediate::new(
-            &self.gpu.device,
+            &self.gpu,
             width,
             height,
             self.surface.format(),

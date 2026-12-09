@@ -81,3 +81,7 @@ cargo test --manifest-path vendor/neocari/Cargo.toml --lib shared_positions_matc
 cargo test --manifest-path vendor/neocari/Cargo.toml --features wgpu --lib packed_tests -- --include-ignored --nocapture
 cargo test --manifest-path vendor/neocari/Cargo.toml --features wgpu --test wgpu_renderer
 ```
+
+## 角色和预览的 PNG 加载峰值
+
+非隔行 RGBA8 PNG 按行解码到 GPU 上传缓冲区，角色的 CPU 侧同时提取点击检测所需的原始 8 位 alpha；预览直接丢弃 CPU 侧行数据。每张 2048×2048 贴图可省去一个 16 MiB 的完整 RGBA8 解码数组。其他格式沿用原图像解码器的像素转换。Linux CI 覆盖逐行像素、点击检测 alpha、RGB 回退和换装失败恢复。上述数字按数组大小计算，实际进程工作集仍受驱动和分配器影响。
