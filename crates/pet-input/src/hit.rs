@@ -50,6 +50,21 @@ impl AlphaTexture {
         }
     }
 
+    /// Stores tightly packed original alpha pixels, reusing them if tiling
+    /// does not save memory.
+    pub fn from_alpha(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        let columns = width as usize;
+        let alpha = AlphaStorage::pack(columns, height as usize, pixels.len(), |x, y| {
+            pixels[y * columns + x]
+        })
+        .unwrap_or_else(|| AlphaStorage::Dense(pixels.into_boxed_slice()));
+        Self {
+            width,
+            height,
+            alpha,
+        }
+    }
+
     /// Heap bytes retained for hit testing, including the tile lookup table.
     pub fn byte_len(&self) -> usize {
         match &self.alpha {
@@ -96,9 +111,20 @@ impl AlphaTexture {
 impl AlphaStorage {
     fn from_texture(texture: &DecodedTexture) -> Self {
         let rgba = texture.rgba();
-        let dense = || Self::Dense(rgba.chunks_exact(4).map(|pixel| pixel[3]).collect());
         let width = texture.width() as usize;
         let height = texture.height() as usize;
+        Self::pack(width, height, rgba.len() / 4, |x, y| {
+            rgba[(y * width + x) * 4 + 3]
+        })
+        .unwrap_or_else(|| Self::Dense(rgba.chunks_exact(4).map(|pixel| pixel[3]).collect()))
+    }
+
+    fn pack(
+        width: usize,
+        height: usize,
+        len: usize,
+        alpha_at: impl Fn(usize, usize) -> u8,
+    ) -> Option<Self> {
         let pixels = width.saturating_mul(height);
         let columns = width.div_ceil(ALPHA_TILE);
         let tile_count = columns.saturating_mul(height.div_ceil(ALPHA_TILE));
@@ -107,43 +133,39 @@ impl AlphaStorage {
         // ever uses more storage than its dense alpha channel.
         if pixels == 0
             || pixels >= (RAW_TILE - PACKED_BASE) as usize
-            || pixels != rgba.len() / 4
+            || pixels != len
             || table_bytes >= pixels
         {
-            return dense();
+            return None;
         }
         let mut tiles = Vec::with_capacity(tile_count);
         let mut mixed = Vec::new();
         for top in (0..height).step_by(ALPHA_TILE) {
             for left in (0..width).step_by(ALPHA_TILE) {
-                let first = rgba[(top * width + left) * 4 + 3];
+                let first = alpha_at(left, top);
                 let bottom = (top + ALPHA_TILE).min(height);
                 let right = (left + ALPHA_TILE).min(width);
-                let uniform = (top..bottom)
-                    .all(|y| (left..right).all(|x| rgba[(y * width + x) * 4 + 3] == first));
+                let uniform = (top..bottom).all(|y| (left..right).all(|x| alpha_at(x, y) == first));
                 if uniform {
                     tiles.push(u32::from(first));
                 } else {
                     let mut tile = [first; ALPHA_TILE * ALPHA_TILE];
                     for (dy, y) in (top..bottom).enumerate() {
-                        let row = &rgba[(y * width + left) * 4..(y * width + right) * 4];
-                        for (dx, pixel) in row.chunks_exact(4).enumerate() {
-                            tile[dy * ALPHA_TILE + dx] = pixel[3];
+                        for (dx, x) in (left..right).enumerate() {
+                            tile[dy * ALPHA_TILE + dx] = alpha_at(x, y);
                         }
                     }
                     tiles.push(store_mixed_tile(&tile, &mut mixed));
                     if table_bytes + mixed.len() >= pixels {
-                        drop(mixed);
-                        drop(tiles);
-                        return dense();
+                        return None;
                     }
                 }
             }
         }
-        Self::Tiled {
+        Some(Self::Tiled {
             tiles: tiles.into_boxed_slice(),
             mixed: mixed.into_boxed_slice(),
-        }
+        })
     }
 }
 

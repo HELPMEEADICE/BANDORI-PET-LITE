@@ -99,6 +99,10 @@ impl Moc2Adapter {
     /// Advances the model; it internally handles drag, blink, breath, motions,
     /// expressions, physics and pose.
     pub fn update(&mut self, delta_seconds: f32) -> bool {
+        self.update_meshes_changed(delta_seconds).is_some()
+    }
+
+    pub(crate) fn update_meshes_changed(&mut self, delta_seconds: f32) -> Option<bool> {
         if let Some(value) = self.mouth_open.take() {
             let _ = self
                 .model
@@ -106,7 +110,7 @@ impl Moc2Adapter {
                 .set_parameter("PARAM_MOUTH_OPEN_Y", value);
         }
         self.model.runtime_mut().set_drag(self.drag.0, self.drag.1);
-        self.model.update(delta_seconds).is_some()
+        self.model.runtime_mut().update_if_needed(delta_seconds)
     }
 
     /// Plays the first motion of a group.

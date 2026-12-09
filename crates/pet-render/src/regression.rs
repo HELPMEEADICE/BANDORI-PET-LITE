@@ -114,14 +114,14 @@ impl<'a> Harness<'a> {
             reference_mask_target: create_mask_target(gpu, &renderer).unwrap(),
             renderer,
             format,
-            blit: Blit::new(&gpu.device, format),
+            blit: Blit::new(gpu, format),
             overlay,
         }
     }
 
     fn pixels(
         &mut self,
-        model: &ModelGpu,
+        model: &mut ModelGpu,
         quality: f32,
         opacity: f32,
         show_fps: bool,
@@ -151,7 +151,7 @@ impl<'a> Harness<'a> {
             || needs_intermediate(quality, opacity, wgpu::CompositeAlphaMode::PreMultiplied))
         .then(|| {
             Intermediate::new(
-                &gpu.device,
+                gpu,
                 scale_dim(SIZE, quality),
                 scale_dim(SIZE, quality),
                 self.format,
@@ -201,7 +201,7 @@ impl<'a> Harness<'a> {
                     &view,
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 );
-                pass.set_pipeline(&self.blit.pipeline);
+                pass.set_pipeline(&self.blit.shared.pipeline);
                 pass.set_bind_group(0, &target.blit_bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -239,6 +239,9 @@ impl<'a> Harness<'a> {
             size,
         );
         gpu.queue.submit([encoder.finish()]);
+        if !reference {
+            model.mask_dirty = false;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         buffer
             .slice(..)
@@ -305,7 +308,7 @@ fn gpu_render_regressions() {
                 model
                     .update_meshes(&gpu, &harness.renderer, &meshes)
                     .unwrap();
-                let reference =
+                let mut reference =
                     ModelGpu::new(&gpu, &harness.renderer, &meshes, &textures, matrix).unwrap();
                 assert_eq!(
                     reference.mask_target.is_some(),
@@ -330,8 +333,8 @@ fn gpu_render_regressions() {
                     (0.75, 0.6, true),
                     (1.0, 0.4, false),
                 ] {
-                    let expected = harness.pixels(&reference, quality, opacity, fps, true);
-                    let actual = harness.pixels(&model, quality, opacity, fps, false);
+                    let expected = harness.pixels(&mut reference, quality, opacity, fps, true);
+                    let actual = harness.pixels(&mut model, quality, opacity, fps, false);
                     assert!(actual.chunks_exact(4).any(|p| p[3] > 0));
                     assert!(actual.chunks_exact(4).any(|p| p[3] == 0));
                     let max_error = actual
@@ -362,20 +365,20 @@ fn gpu_render_regressions() {
                 model
                     .update_meshes(&gpu, &harness.renderer, &meshes)
                     .unwrap();
-                let reference =
+                let mut reference =
                     ModelGpu::new(&gpu, &harness.renderer, &meshes, &textures, matrix).unwrap();
                 assert_eq!(model.clipping_plan, reference.clipping_plan);
                 assert_eq!(
                     model.mask_target.is_some(),
                     !reference.clipping.contexts().is_empty()
                 );
-                let actual = harness.pixels(&model, 1.0, 1.0, true, false);
-                let expected = harness.pixels(&reference, 1.0, 1.0, true, true);
+                let actual = harness.pixels(&mut model, 1.0, 1.0, true, false);
+                let expected = harness.pixels(&mut reference, 1.0, 1.0, true, true);
                 assert!(actual
                     .iter()
                     .zip(&expected)
                     .all(|(a, b)| a.abs_diff(*b) <= 1));
-                let preview = ModelGpu::with_textures(
+                let mut preview = ModelGpu::with_textures(
                     &gpu,
                     &harness.renderer,
                     WgpuMeshBuffers::from_static_drawables(&gpu.device, &meshes).unwrap(),
@@ -383,11 +386,11 @@ fn gpu_render_regressions() {
                     matrix,
                 )
                 .unwrap();
-                assert_eq!(harness.pixels(&preview, 1.0, 1.0, true, false), actual);
+                assert_eq!(harness.pixels(&mut preview, 1.0, 1.0, true, false), actual);
             }
             // The single atlas holds 36 distinct clipping groups. The 37th
             // valid group makes layout fail after the meshes are uploaded.
-            let expected = harness.pixels(&model, 1.0, 1.0, false, false);
+            let expected = harness.pixels(&mut model, 1.0, 1.0, false, false);
             let mask_count = 37;
             let mut overflowing = Vec::new();
             for mask in 0..mask_count {
@@ -415,7 +418,94 @@ fn gpu_render_regressions() {
             model
                 .update_meshes(&gpu, &harness.renderer, &valid)
                 .unwrap();
-            assert_eq!(harness.pixels(&model, 1.0, 1.0, false, false), expected);
+            assert_eq!(harness.pixels(&mut model, 1.0, 1.0, false, false), expected);
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan software adapter; run by Linux CI"]
+fn gpu_render_regressions_reuse_masks_and_stream_png_pixels() {
+    let (gpu, _) = Gpu::create_on_backends(false, None, wgpu::Backends::VULKAN).unwrap();
+    let mut harness = Harness::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let first = Intermediate::new(&gpu, 96, 96, harness.format, harness.blit.clone());
+    let other_blit = Blit::new(&gpu, harness.format);
+    let second = Intermediate::new(&gpu, 96, 96, harness.format, other_blit.clone());
+    let resized = Intermediate::new(&gpu, 96, 95, harness.format, other_blit);
+    assert!(Arc::ptr_eq(&first.view, &second.view));
+    assert!(!Arc::ptr_eq(&first.view, &resized.view));
+    assert!(Arc::ptr_eq(&first.blit.shared, &second.blit.shared));
+    assert_ne!(first.blit.opacity, second.blit.opacity);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/neocari/assets/models/Wanko/Wanko.1024/texture_00.png");
+    let decoded = DecodedTexture::load(&path).unwrap();
+    let mut offset = 0;
+    let uploaded = harness
+        .renderer
+        .load_texture_with_rows(&gpu.device, &gpu.queue, path, |width, height, row| {
+            assert_eq!((width, height), (decoded.width(), decoded.height()));
+            assert_eq!(row, &decoded.rgba()[offset..offset + row.len()]);
+            offset += row.len();
+        })
+        .unwrap();
+    assert_eq!(offset, decoded.rgba().len());
+
+    let mut meshes = [
+        quad(0, 0, 0.0, 0.0, 0.0, vec![]),
+        quad(0, 0, 0.8, 1.0, 0.0, vec![0]),
+        quad(0, 0, 0.5, 2.0, 0.0, vec![]),
+    ];
+    let mut model = ModelGpu::from_buffers(
+        &gpu,
+        &harness.renderer,
+        WgpuMeshBuffers::from_drawables(&gpu.device, &meshes).unwrap(),
+        vec![uploaded],
+        Matrix44::identity(),
+    )
+    .unwrap();
+    for step in 0..5 {
+        match step {
+            1 => meshes[2] = quad(0, 0, 0.5, 2.0, 0.19, vec![]),
+            2 => meshes[1] = quad(0, 0, 0.5, 1.0, 0.0, vec![0]),
+            3 => {
+                let vertices = meshes[0]
+                    .vertices()
+                    .iter()
+                    .map(|vertex| {
+                        let [u, v] = vertex.uv();
+                        Moc3DrawableVertex::new(vertex.position(), [1.0 - u, v])
+                    })
+                    .collect();
+                meshes[0] = Moc3DrawableMesh::from_parts(
+                    0,
+                    0,
+                    0.0,
+                    0.0,
+                    vertices,
+                    vec![0, 1, 2, 0, 2, 3],
+                    vec![],
+                );
+            }
+            4 => meshes[1] = quad(0, 0, 0.5, 1.0, -0.15, vec![0]),
+            _ => {}
+        }
+        model
+            .update_meshes(&gpu, &harness.renderer, &meshes)
+            .unwrap();
+        assert_eq!(model.mask_dirty, matches!(step, 0 | 3 | 4), "step {step}");
+        let mut reference = ModelGpu::new(
+            &gpu,
+            &harness.renderer,
+            &meshes,
+            std::slice::from_ref(&decoded),
+            Matrix44::identity(),
+        )
+        .unwrap();
+        let expected = harness.pixels(&mut reference, 0.75, 0.6, false, true);
+        assert!(expected.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(
+            harness.pixels(&mut model, 0.75, 0.6, false, false) == expected,
+            "step {step}"
+        );
     }
 }
