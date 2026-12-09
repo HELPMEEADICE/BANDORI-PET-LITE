@@ -1121,24 +1121,30 @@ impl Role {
         model: &ModelHandle,
         matrix: neocari::core::Matrix44,
     ) -> RoleResult<(ModelGpu, Arc<Vec<AlphaTexture>>)> {
-        let decoded = model.decode_textures();
-        let mut textures = Vec::with_capacity(decoded.len());
-        let mut rgba_bytes = 0;
-        let model_gpu = renderer.upload_model_streaming(
-            model.meshes(),
-            matrix,
-            decoded.map(|texture| texture.map_err(RoleError::from)),
-            |texture| {
-                rgba_bytes += texture.rgba().len();
-                textures.push(AlphaTexture::from(texture));
-            },
-        )?;
+        let paths = model.texture_paths();
+        let mut textures = Vec::with_capacity(paths.len());
+        let gpu = renderer.gpu();
+        let uploaded = paths.map(|path| {
+            let mut alpha = Vec::new();
+            let texture = renderer
+                .renderer()
+                .load_texture_with_rows(&gpu.device, &gpu.queue, path, |width, height, row| {
+                    if alpha.is_empty() {
+                        alpha.reserve_exact(width as usize * height as usize);
+                    }
+                    alpha.extend(row.chunks_exact(4).map(|pixel| pixel[3]));
+                })
+                .map_err(pet_live2d::Live2dError::from)?;
+            textures.push(AlphaTexture::from_alpha(
+                texture.width(),
+                texture.height(),
+                alpha,
+            ));
+            Ok::<_, RoleError>(texture)
+        });
+        let model_gpu = renderer.upload_model_with_textures(model.meshes(), matrix, uploaded)?;
         let alpha_bytes: usize = textures.iter().map(AlphaTexture::byte_len).sum();
-        info!(
-            alpha_bytes,
-            released_rgba_bytes = rgba_bytes,
-            "CPU textures reduced to lossless alpha"
-        );
+        info!(alpha_bytes, "atlases uploaded with lossless hit-test alpha");
         Ok((model_gpu, Arc::new(textures)))
     }
 

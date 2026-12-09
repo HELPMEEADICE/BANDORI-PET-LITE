@@ -15,7 +15,7 @@ mod moc2;
 mod moc3;
 mod transition;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use blink::{BlinkBreath, BlinkOutput};
 pub use moc2::Moc2Adapter;
@@ -38,6 +38,9 @@ pub enum Live2dError {
         #[source]
         source: neocari::assets::AssetLoadError,
     },
+    /// A model texture could not be decoded or uploaded.
+    #[error(transparent)]
+    Texture(#[from] neocari::render::wgpu::WgpuTextureLoadError),
     /// The model file name did not identify a supported format.
     #[error("unsupported model file: {0}")]
     Unsupported(String),
@@ -125,6 +128,16 @@ impl ModelHandle {
     pub fn decode_textures(
         &self,
     ) -> impl ExactSizeIterator<Item = Result<DecodedTexture, Live2dError>> + '_ {
+        self.texture_paths().map(|path| {
+            DecodedTexture::load(&path).map_err(|source| Live2dError::Load {
+                path: path.display().to_string(),
+                source,
+            })
+        })
+    }
+
+    /// Texture file paths in the model's atlas order.
+    pub fn texture_paths(&self) -> impl ExactSizeIterator<Item = PathBuf> + '_ {
         let (dir, files) = match self {
             Self::Moc2(adapter) => {
                 let model = adapter.runtime();
@@ -138,13 +151,7 @@ impl ModelHandle {
                 adapter.runtime().runtime().model().textures(),
             ),
         };
-        files.iter().map(move |file| {
-            let path = dir.join(file);
-            DecodedTexture::load(&path).map_err(|source| Live2dError::Load {
-                path: path.display().to_string(),
-                source,
-            })
-        })
+        files.iter().map(move |file| dir.join(file))
     }
 
     /// Static model facts.
@@ -187,10 +194,10 @@ impl ModelHandle {
     }
 
     /// Advances animation and returns whether the renderer needs to refresh its
-    /// meshes. Cubism 2 always requests a refresh. `None` means evaluation failed.
+    /// meshes. `None` means evaluation failed.
     pub fn update_meshes_changed(&mut self, delta_seconds: f32) -> Option<bool> {
         match self {
-            ModelHandle::Moc2(adapter) => adapter.update(delta_seconds).then_some(true),
+            ModelHandle::Moc2(adapter) => adapter.update_meshes_changed(delta_seconds),
             ModelHandle::Moc3(adapter) => adapter.update_meshes_changed(delta_seconds),
         }
     }

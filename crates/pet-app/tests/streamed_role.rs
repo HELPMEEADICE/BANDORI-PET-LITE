@@ -84,10 +84,10 @@ impl ApplicationHandler for Scenario {
         role.advance_model(1.0 / 60.0);
         assert!(role.render());
 
-        let extra = image::RgbaImage::from_pixel(4, 4, image::Rgba([67, 80, 210, 91]));
-        extra.save(resolved.costume_dir.join("extra.png")).unwrap();
-        let expected_extra =
-            AlphaTexture::from(neocari::assets::DecodedTexture::new(4, 4, extra.into_raw()));
+        let extra = image::RgbImage::from_pixel(4, 4, image::Rgb([67, 80, 210]));
+        let extra_path = resolved.costume_dir.join("extra.png");
+        extra.save(&extra_path).unwrap();
+        let expected_extra = AlphaTexture::from(DecodedTexture::load(&extra_path).unwrap());
         role.swap_model(&replacement, &cache, &config).unwrap();
         assert_eq!(role.window.id(), window);
         assert_eq!(role.costume, replacement.costume);

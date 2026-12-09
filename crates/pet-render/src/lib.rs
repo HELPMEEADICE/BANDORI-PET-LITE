@@ -17,6 +17,7 @@ mod overlay;
 mod regression;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
@@ -371,6 +372,8 @@ pub struct ModelGpu {
     clipping: WgpuClippingResources,
     clipping_dirty: bool,
     mask_target: Option<WgpuMaskRenderTarget>,
+    mask_sources: Vec<bool>,
+    mask_dirty: bool,
     transform: WgpuTransform,
     drawable_count: usize,
 }
@@ -450,6 +453,8 @@ impl ModelGpu {
         };
         let transform = renderer.create_transform(&gpu.device, &matrix);
         let drawable_count = mesh_buffers.drawables().len();
+        let mask_sources = mask_sources(&clipping, drawable_count);
+        let mask_dirty = mask_target.is_some();
         Ok(Self {
             mesh_buffers,
             textures,
@@ -457,6 +462,8 @@ impl ModelGpu {
             clipping,
             clipping_dirty: false,
             mask_target,
+            mask_sources,
+            mask_dirty,
             transform,
             drawable_count,
         })
@@ -469,15 +476,24 @@ impl ModelGpu {
         renderer: &WgpuLive2dRenderer,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<(), RenderError> {
-        match self.mesh_buffers.update_drawables(&gpu.queue, meshes) {
+        let mut clipping_bounds_changed = false;
+        let update = self.mesh_buffers.update_drawables_with_changes(
+            &gpu.queue,
+            meshes,
+            |index, bounds_changed, mask_changed| {
+                clipping_bounds_changed |=
+                    bounds_changed && self.clipping.context_for_drawable(index).is_some();
+                self.mask_dirty |= mask_changed && self.mask_sources.get(index) == Some(&true);
+            },
+        );
+        match update {
             Ok(update) => {
                 if update.visibility_changed() {
                     // Plans group visible meshes, so part fades can change the
                     // membership even when geometry and mask ids stay fixed.
                     self.clipping_plan = WgpuClippingPlan::from_mesh_buffers(&self.mesh_buffers);
                 }
-                self.clipping_dirty |= update.visibility_changed()
-                    || (update.bounds_changed() && !self.clipping_plan.contexts().is_empty());
+                self.clipping_dirty |= update.visibility_changed() || clipping_bounds_changed;
             }
             Err(_) => {
                 self.mesh_buffers = WgpuMeshBuffers::from_drawables(&gpu.device, meshes)
@@ -503,6 +519,7 @@ impl ModelGpu {
         if !self.clipping_dirty {
             return Ok(());
         }
+        self.mask_dirty = true;
         self.clipping_plan
             .prepare_single_texture_masks(&self.mesh_buffers)
             .map_err(|error| RenderError::Clipping(format!("{error:?}")))?;
@@ -516,6 +533,9 @@ impl ModelGpu {
             self.clipping = renderer
                 .create_clipping_resources(&gpu.device, &self.clipping_plan)
                 .map_err(|error| RenderError::Clipping(format!("{error:?}")))?;
+            self.mask_sources = mask_sources(&self.clipping, self.drawable_count);
+        } else if self.mask_sources.len() != self.drawable_count {
+            self.mask_sources = mask_sources(&self.clipping, self.drawable_count);
         }
         // Mesh buffers already contain the new pose. A failed refresh must
         // still be retried when the next frame has byte-identical geometry.
@@ -597,6 +617,18 @@ impl ModelGpu {
     }
 }
 
+fn mask_sources(clipping: &WgpuClippingResources, drawable_count: usize) -> Vec<bool> {
+    let mut sources = vec![false; drawable_count];
+    for context in clipping.contexts() {
+        for &index in context.mask_drawable_indices() {
+            if let Some(source) = sources.get_mut(index) {
+                *source = true;
+            }
+        }
+    }
+    sources
+}
+
 fn create_mask_target(
     gpu: &Gpu,
     renderer: &WgpuLive2dRenderer,
@@ -631,6 +663,41 @@ pub fn render_preview(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, RenderError> {
+    render_preview_with(meshes, matrix, width, height, |gpu, renderer| {
+        textures
+            .iter()
+            .map(|texture| upload_texture(gpu, renderer, texture))
+            .collect()
+    })
+}
+
+/// Renders a preview while uploading each atlas directly from its file.
+pub fn render_preview_from_files(
+    meshes: &[Moc3DrawableMesh],
+    texture_paths: impl IntoIterator<Item = PathBuf>,
+    matrix: Matrix44,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, RenderError> {
+    render_preview_with(meshes, matrix, width, height, |gpu, renderer| {
+        texture_paths
+            .into_iter()
+            .map(|path| {
+                renderer
+                    .load_texture_with_rows(&gpu.device, &gpu.queue, path, |_, _, _| {})
+                    .map_err(|error| RenderError::Texture(error.to_string()))
+            })
+            .collect()
+    })
+}
+
+fn render_preview_with(
+    meshes: &[Moc3DrawableMesh],
+    matrix: Matrix44,
+    width: u32,
+    height: u32,
+    upload_textures: impl FnOnce(&Gpu, &WgpuLive2dRenderer) -> Result<Vec<WgpuTexture>, RenderError>,
+) -> Result<Vec<u8>, RenderError> {
     let gpu = Gpu::new(true, None)?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let renderer = gpu.renderer(format);
@@ -639,7 +706,8 @@ pub fn render_preview(
     let mesh_buffers = WgpuMeshBuffers::from_static_drawables(&gpu.device, meshes)
         .or_else(|| WgpuMeshBuffers::from_drawables(&gpu.device, meshes))
         .ok_or(RenderError::MeshUpload)?;
-    let model = ModelGpu::with_textures(&gpu, &renderer, mesh_buffers, textures, matrix)?;
+    let textures = upload_textures(&gpu, &renderer)?;
+    let model = ModelGpu::from_buffers(&gpu, &renderer, mesh_buffers, textures, matrix)?;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bandori-picker.preview"),
         size: wgpu::Extent3d {
@@ -914,7 +982,9 @@ fn encode_frame(
     intermediate: Option<&Intermediate>,
     overlay: Option<&overlay::FpsOverlay>,
 ) -> Result<(), RenderError> {
-    model.draw_masks(encoder, renderer)?;
+    if model.mask_dirty {
+        model.draw_masks(encoder, renderer)?;
+    }
 
     // Draw directly to the surface when no scaling or opacity blit is needed.
     {
@@ -1213,6 +1283,23 @@ impl SceneRenderer {
         ModelGpu::from_stream(&self.gpu, &self.renderer, meshes, matrix, textures, consume)
     }
 
+    /// Builds a model with textures uploaded by this scene's renderer.
+    pub fn upload_model_with_textures<E>(
+        &self,
+        meshes: &[Moc3DrawableMesh],
+        matrix: Matrix44,
+        textures: impl IntoIterator<Item = Result<WgpuTexture, E>>,
+    ) -> Result<ModelGpu, E>
+    where
+        E: From<RenderError>,
+    {
+        let mesh_buffers = WgpuMeshBuffers::from_drawables(&self.gpu.device, meshes)
+            .ok_or(RenderError::MeshUpload)?;
+        let textures = textures.into_iter().collect::<Result<_, _>>()?;
+        ModelGpu::from_buffers(&self.gpu, &self.renderer, mesh_buffers, textures, matrix)
+            .map_err(E::from)
+    }
+
     /// Renders one frame, uploading new meshes once a surface frame is available.
     pub fn render(
         &mut self,
@@ -1305,6 +1392,7 @@ impl SceneRenderer {
         }
 
         self.gpu.queue.submit([encoder.finish()]);
+        model.mask_dirty = false;
         self.gpu.queue.present(frame);
         Ok(updated.is_ok())
     }
