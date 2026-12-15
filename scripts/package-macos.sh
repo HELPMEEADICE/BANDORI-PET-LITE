@@ -51,7 +51,7 @@ CONTENTS="$APP/Contents"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/assets"
 cp "$BIN_DIR/bandori-pet" "$BIN_DIR/bandori-ui" "$CONTENTS/MacOS/"
 chmod 755 "$CONTENTS/MacOS/bandori-pet" "$CONTENTS/MacOS/bandori-ui"
-cp "$ROOT/assets/band.json" "$ROOT/assets/outfit.json" "$CONTENTS/Resources/assets/"
+cp "$ROOT/assets/band.json" "$ROOT/assets/outfit.json" "$ROOT/assets/revue_starlight_band.json" "$ROOT/assets/revue_starlight_outfit.json" "$CONTENTS/Resources/assets/"
 cp "$ROOT/LICENSE" "$ROOT/NOTICE.md" "$CONTENTS/Resources/"
 
 # Use the existing project icon at all standard Retina sizes.

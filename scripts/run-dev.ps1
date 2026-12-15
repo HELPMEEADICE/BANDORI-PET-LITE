@@ -6,7 +6,8 @@
 .DESCRIPTION
     Creates .\run\ with:
       bandori-pet.exe, bandori-ui.exe   (from target\debug or target\release)
-      assets\band.json, assets\outfit.json
+      assets\*.json
+      revue_starlight_models\<name>.zst (optional)
       models\<character>.zst            (copied from -ModelsFrom)
       config.json                       (seeded for the first character)
 
@@ -16,12 +17,17 @@
 .PARAMETER Characters
     Archive stems to copy (default: kasumi, anon, asuka).
 
+.PARAMETER RevueFrom
+    Optional directory containing Re LIVE packages such as karen.zst.
+    All .zst files from this directory are staged.
+
 .PARAMETER Release
     Use the release build instead of the debug build.
 #>
 param(
     [string]$ModelsFrom = "C:\oss\BANDORI-PET-REV\models",
     [string[]]$Characters = @("kasumi", "anon", "asuka"),
+    [string]$RevueFrom,
     [switch]$Release
 )
 
@@ -39,7 +45,12 @@ Write-Host "== staging $runDir ==" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $runDir, "$runDir\assets", "$runDir\models" | Out-Null
 Copy-Item "$root\target\$profile\bandori-pet.exe" $runDir -Force
 Copy-Item "$root\target\$profile\bandori-ui.exe" $runDir -Force
-Copy-Item "$root\assets\band.json", "$root\assets\outfit.json" "$runDir\assets" -Force
+Copy-Item "$root\assets\*.json" "$runDir\assets" -Force
+if ($RevueFrom) {
+    $revueDir = Join-Path $runDir "revue_starlight_models"
+    New-Item -ItemType Directory -Force -Path $revueDir | Out-Null
+    Get-ChildItem -LiteralPath $RevueFrom -File -Filter '*.zst' | Copy-Item -Destination $revueDir -Force
+}
 
 $first = $null
 foreach ($character in $Characters) {
@@ -52,13 +63,13 @@ foreach ($character in $Characters) {
     Copy-Item $source "$runDir\models\" -Force
 }
 
-if ($null -eq $first) {
+if ($null -eq $first -and !$RevueFrom) {
     Write-Warning "no archives copied; start the app and pick a model in the settings window"
     exit 1
 }
 
 $configPath = Join-Path $runDir "config.json"
-if (-not (Test-Path $configPath)) {
+if ($first -and -not (Test-Path $configPath)) {
     @{
         schema_version = 1
         character      = $first

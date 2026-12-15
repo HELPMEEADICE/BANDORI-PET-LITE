@@ -58,7 +58,7 @@ try {
     New-Item -ItemType Directory -Force -Path "$payload/assets/icons", $packages | Out-Null
     try {
         Copy-Item -LiteralPath "$binDir/bandori-pet.exe", "$binDir/bandori-ui.exe", "$root/LICENSE", "$root/NOTICE.md" -Destination $payload
-        Copy-Item -LiteralPath "$root/assets/band.json", "$root/assets/outfit.json" -Destination "$payload/assets"
+        Copy-Item -LiteralPath "$root/assets/band.json", "$root/assets/outfit.json", "$root/assets/revue_starlight_band.json", "$root/assets/revue_starlight_outfit.json" -Destination "$payload/assets"
         Copy-Item -LiteralPath "$root/assets/icons/bandori.png", "$root/assets/icons/bandori.ico" -Destination "$payload/assets/icons"
         $name = "BANDORI-PET-LITE-$Version-windows-$arch"
         Compress-Archive -LiteralPath $payload -DestinationPath "$packages/$name.zip" -Force

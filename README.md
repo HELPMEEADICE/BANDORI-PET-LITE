@@ -6,7 +6,7 @@
 [![winit 0.30](https://img.shields.io/badge/winit-0.30-informational)](https://github.com/rust-windowing/winit)
 [![Neocari Live2D](https://img.shields.io/badge/Live2D-Neocari-ff69b4)](https://github.com/HELPMEEADICE/Neocari)
 
-把 BanG Dream! 的 Live2D 角色放到 Windows、macOS 或 Linux（X11）桌面上。你可以拖动角色、点击不同部位触发动作，也可以同时放上多个角色，给他们各自换装。
+把 BanG Dream! 和《少女☆歌剧 Revue Starlight -Re LIVE-》的 Live2D 角色放到 Windows、macOS 或 Linux（X11）桌面上。你可以拖动角色、点击不同部位触发动作，也可以同时放上多个角色，给他们各自换装。
 
 项目使用 Rust 和 [Neocari](https://github.com/HELPMEEADICE/Neocari) 构建，支持 Cubism 2 的 `.moc` 和 Cubism 3/4/5 的 `.moc3` 模型。本仓库不包含模型文件；可以在程序里下载，也可以导入已有的模型包。
 
@@ -21,6 +21,20 @@ Linux 暂时支持 X11，需要启用透明合成的桌面环境、支持 Vulkan
 首次启动时，如果没有找到模型，程序会打开「模型下载与更新」页面；下载喜欢的角色后就可以选择服装了。
 
 也可以提前把模型包放进数据目录下的 `models/`（Windows 默认位于运行目录）。模型包为 `.zst` 格式的 tar 归档，每套服装占一个顶层目录，包含 `model.json` 或 `*.model3.json`。角色和服装名称使用内置目录；如有需要，也可以在数据目录的 `assets/` 下提供 `band.json` 和 `outfit.json`。
+
+## Revue Starlight DLC
+
+点击设置左上角的作品标志，在 BanG Dream! 和 Revue Starlight 之间切换。颜色从标志处向外展开。程序会把选择记在 `config.json` 的 `revue_theme` 中，浅色和深色模式仍可单独设置。
+
+1. 切换到 Revue Starlight，打开「模型下载与更新」，下载想用的角色。搜索支持姓名、学校、角色 ID 和英文文件名。
+2. 在「角色列表」选「添加 Live2D 模型」，按学校、角色、服装依次选择。这样能保留桌面上的 BanG Dream! 角色。「切换角色」会替换当前选中的角色。
+3. 切换作品后，桌面角色和位置都会保留。角色选择、收藏、最近使用及批量下载仅显示或处理当前作品。要选择另一部作品的角色，先点击左上角切回。
+
+离线安装时，把已有的 Re LIVE! 角色包放在数据目录的 `revue_starlight_models/`，例如 `revue_starlight_models/karen.zst`。可直接复制 BANDORI-PET-REV 的 `.zst`，无需解压。`assets/revue_starlight_band.json` 和 `assets/revue_starlight_outfit.json` 提供 6 个学校分组、32 个角色及 1,019 套服装的名称。程序内置了这两份目录。两部作品的 `maya.zst` 和 `rui.zst` 各自放在对应目录中。
+
+Poppin'Party 和 RAISE A SUILEN 的 15 套联动服装在 BanG Dream! 的 10 个角色包里。在 BanG Dream! 主题下更新相应角色，然后在服装列表搜索 `Re LIVE!`。
+
+仓库中的 `revue_starlight_audio_reference/` 提供 32 段日语 TTS 参考录音，文件名对应角色 ID（如 `rs_101.wav`）。`dialog.json` 是逐句台词，`sources.json` 记录原音频编号。LITE 本身没有语音合成引擎，录音供外部 TTS 工具使用。
 
 ## 桌面上的操作
 
@@ -43,7 +57,7 @@ Linux 暂时支持 X11，需要启用透明合成的桌面环境、支持 Vulkan
 
 在设置中打开「模型下载与更新」，可以按角色、乐队或 key 搜索，单独下载或更新角色，也可以批量下载缺失的模型或更新已安装的模型。下载过程中可以查看进度和取消任务。
 
-模型来自 ModelScope 的 `HELPMEEADICE/BanG-Dream-Live2D` 数据集。程序会先校验下载的归档，再替换已有文件；下载失败或取消时会保留原来的模型。完成后列表会自动刷新，正在使用的角色也会重新加载。
+模型来自 ModelScope 的 `HELPMEEADICE/BanG-Dream-Live2D` 和 `HELPMEEADICE/Revue-Starlight-Live2D` 数据集。程序会先校验下载的归档，再替换已有文件；下载失败或取消时会保留原来的模型。完成后列表会自动刷新，正在使用的角色也会重新加载。
 
 Windows 设置保存在运行目录的 `config.json` 中。macOS 的配置、模型和日志保存在 `~/Library/Application Support/BandoriPetLite/`，解压缓存保存在 `~/Library/Caches/BandoriPetLite/cache/`；应用包内只放程序和内置资源，升级应用不会覆盖这些数据。模型暂时缺失或加载失败时，程序会保留对应的角色配置，方便之后恢复。
 
@@ -87,7 +101,7 @@ $env:BANDORI_PET_ROOT = "$PWD\run"
 .\run\bandori-pet.exe
 ```
 
-脚本默认复制 `kasumi`、`anon` 和 `asuka` 的归档；可以通过 `-Characters` 指定其他角色，或使用 `-Release` 构建 release 版本。`BANDORI_PET_ROOT` 用于指定运行目录；开发和测试还可以使用 `RUST_LOG`、`BANDORI_PET_HEADLESS` 和 `BANDORI_PET_EXIT_AFTER_SECS`。
+脚本默认复制 `kasumi`、`anon` 和 `asuka` 的归档；可以通过 `-Characters` 指定其他角色，可用 `-RevueFrom C:\oss\BANDORI-PET-REV\revue_starlight_models` 一并复制 DLC 包，或使用 `-Release` 构建 release 版本。`BANDORI_PET_ROOT` 用于指定运行目录；开发和测试还可以使用 `RUST_LOG`、`BANDORI_PET_HEADLESS` 和 `BANDORI_PET_EXIT_AFTER_SECS`。
 
 ### Linux 构建与打包
 

@@ -44,7 +44,7 @@ APP="$STAGING/BANDORI-PET-LITE"
 mkdir -p "$APP/assets/icons"
 cp "$BIN_DIR/bandori-pet" "$BIN_DIR/bandori-ui" "$APP/"
 chmod 755 "$APP/bandori-pet" "$APP/bandori-ui"
-cp "$ROOT/assets/band.json" "$ROOT/assets/outfit.json" "$APP/assets/"
+cp "$ROOT/assets/band.json" "$ROOT/assets/outfit.json" "$ROOT/assets/revue_starlight_band.json" "$ROOT/assets/revue_starlight_outfit.json" "$APP/assets/"
 cp "$ROOT/assets/icons/bandori.png" "$APP/assets/icons/"
 cp "$ROOT/LICENSE" "$ROOT/NOTICE.md" "$ROOT/docs/LINUX.md" "$APP/"
 tar -czf "$STAGING/BANDORI-PET-LITE.tar.gz" -C "$STAGING" BANDORI-PET-LITE
