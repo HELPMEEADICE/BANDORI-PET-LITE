@@ -1,7 +1,7 @@
 //! Stable config keys distinguish the two Maya and Rui packages, including in caches.
 use std::path::{Path, PathBuf};
 
-pub const REVUE_DIR: &str = "revue_starlight_models";
+pub use pet_config::paths::REVUE_DIR;
 const PACKS: &[(&str, &str)] = &[
     ("rs_101", "karen"),
     ("rs_102", "hikari"),

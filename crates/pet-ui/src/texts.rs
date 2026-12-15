@@ -42,6 +42,7 @@ pub(crate) fn texts(lang: Lang) -> crate::Texts {
         costume_prefix: t(Key::CostumePrefix),
         no_active_model: t(Key::NoActiveModel),
         band_prefix: t(Key::BandPrefix),
+        school_prefix: t(Key::SchoolPrefix),
         switch_model_button: t(Key::SwitchModelButton),
         switch_model_accessible: t(Key::SwitchModelAccessible),
         pick_new_hint: t(Key::PickNewHint),
@@ -123,7 +124,19 @@ pub(crate) fn texts(lang: Lang) -> crate::Texts {
 /// Applies `lang` to the settings window: copy, label lists and the font that
 /// can actually draw this language.
 pub(crate) fn apply(window: &SettingsWindow, lang: Lang) {
-    window.set_t(texts(lang));
+    let mut copy = texts(lang);
+    if window.get_revue() {
+        copy.downloads_hint = lang.text(Key::RevueDownloadsHint).into();
+        copy.download_search_placeholder = lang.text(Key::RevueDownloadSearchPlaceholder).into();
+        copy.download_source = lang
+            .text(Key::DownloadSource)
+            .replace("BanG-Dream-Live2D", "Revue-Starlight-Live2D")
+            .into();
+        copy.picker_choose_band = lang.text(Key::PickerChooseSchool).into();
+        copy.picker_back_band = lang.text(Key::PickerBackSchool).into();
+        copy.picker_search_placeholder = lang.text(Key::RevuePickerSearchPlaceholder).into();
+    }
+    window.set_t(copy);
     window.set_ui_font(ui_font(lang).into());
     window.set_language_index(lang.index() as i32);
     window.set_theme_labels(labels(

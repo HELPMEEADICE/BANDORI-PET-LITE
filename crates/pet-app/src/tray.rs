@@ -39,13 +39,14 @@ impl Tray {
     pub fn new(
         sender: Sender<TrayEvent>,
         language: Lang,
+        revue: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // winit does not initialize or dispatch GTK. AppIndicator and muda must
         // be created and pumped on this same event-loop thread.
         #[cfg(target_os = "linux")]
         gtk::init()?;
         let (menu, ids) = menu_for(language)?;
-        let icon = build_icon()?;
+        let icon = build_icon(revue)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
             .with_tooltip("BANDORI-PET-LITE")
@@ -59,6 +60,15 @@ impl Tray {
             sender,
             language,
         })
+    }
+
+    /// Change the tray artwork without rebuilding the menu.
+    pub fn set_collection(&self, revue: bool) {
+        if let Ok(icon) = build_icon(revue) {
+            if let Err(error) = self._icon.set_icon(Some(icon)) {
+                warn!(%error, "failed to update tray icon");
+            }
+        }
     }
 
     /// Rebuilds the menu when the UI language changed.
@@ -154,9 +164,9 @@ fn menu_for(language: Lang) -> Result<LocalizedMenu, Box<dyn std::error::Error>>
 }
 
 /// Embeds the same logo as the settings window, including its alpha channel.
-fn build_icon() -> Result<Icon, Box<dyn std::error::Error>> {
+fn build_icon(revue: bool) -> Result<Icon, Box<dyn std::error::Error>> {
     const SIZE: u32 = 32;
-    let image = crate::brand::icon_rgba(SIZE)?;
+    let image = crate::brand::icon_rgba(SIZE, revue)?;
     Icon::from_rgba(image.into_raw(), SIZE, SIZE).map_err(|error| {
         warn!(%error, "failed to build tray icon");
         Box::new(error) as Box<dyn std::error::Error>

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pet_assets::catalog::Catalog;
+use pet_assets::collection::is_revue;
 use pet_config::{ClickAction, Config, Paths, SettingsPatch, CLICK_REGIONS};
 use pet_i18n::{Key, Lang};
 use pet_ipc::{Connection, Message, ModelData, SettingsPage};
@@ -114,6 +115,7 @@ pub fn run(pipe: &str, paths: &Paths) -> Result<(), UiError> {
         Rc::clone(&send),
     )?;
     downloads.wire(&window);
+    wire_collection(&window, picker.clone(), downloads.clone());
     downloads.refresh(&window);
     window.set_about_lines(ModelRc::new(VecModel::from(
         pet_config::about_lines(paths, &Config::default(), Lang::default())
@@ -135,6 +137,9 @@ pub fn run(pipe: &str, paths: &Paths) -> Result<(), UiError> {
             let Some(window) = window_weak.upgrade() else {
                 return;
             };
+            if is_revue(&character) != window.get_revue() {
+                return;
+            }
             let catalog = catalog.borrow();
             let Some(selected) = catalog.find(&character, &costume) else {
                 return;
@@ -239,6 +244,9 @@ pub fn run(pipe: &str, paths: &Paths) -> Result<(), UiError> {
                 ("costume", serde_json::json!(entry.costume)),
             ]);
             if let Some(window) = weak.upgrade() {
+                if is_revue(&entry.character) != window.get_revue() {
+                    return;
+                }
                 if send(&Message::SettingsPatch { patch }) {
                     window.set_picking_model(false);
                     window.set_adding_model(false);
@@ -489,6 +497,71 @@ pub fn run(pipe: &str, paths: &Paths) -> Result<(), UiError> {
     result.map_err(UiError::Slint)
 }
 
+// Mask the old frame rather than clipping live widgets: rounded clips are
+// rectangular on some Slint backends. Only one span per row needs clearing.
+fn reveal_frame(previous: slint::Image, progress: f32, logical_width: f32) -> slint::Image {
+    let Some(mut pixels) = previous.to_rgba8() else {
+        return previous;
+    };
+    let width = pixels.width() as usize;
+    if width == 0 || logical_width <= 0.0 {
+        return previous;
+    }
+    let scale = width as f32 / logical_width;
+    let (cx, cy) = (30.0 * scale, 31.0 * scale);
+    let radius = progress * (width as f32 - cx).hypot(pixels.height() as f32 - cy);
+    for (y, row) in pixels.make_mut_slice().chunks_exact_mut(width).enumerate() {
+        let dy = (y as f32 - cy).abs();
+        if dy >= radius {
+            continue;
+        }
+        let dx = (radius * radius - dy * dy).sqrt();
+        let left = ((cx - dx) as usize).min(width);
+        let right = ((cx + dx).ceil() as usize).min(width);
+        row[left..right].fill(slint::Rgba8Pixel::default());
+    }
+    slint::Image::from_rgba8(pixels)
+}
+
+fn wire_collection(
+    window: &SettingsWindow,
+    picker: Rc<picker::Picker>,
+    downloads: Rc<downloads::Downloads>,
+) {
+    let weak = window.as_weak();
+    window.on_reveal_frame(reveal_frame);
+    window.on_switch_collection(move || {
+        let Some(window) = weak.upgrade() else { return };
+        if window.get_revealing() || window.get_importing() {
+            return;
+        }
+        let previous = window.window().take_snapshot().ok();
+        let revue = !window.get_revue();
+        change_collection(&window, revue, &picker, &downloads);
+        window.invoke_patch_bool("revue_theme".into(), revue);
+        if let Some(snapshot) = previous {
+            window.invoke_begin_reveal(slint::Image::from_rgba8(snapshot));
+        }
+    });
+}
+
+fn change_collection(
+    window: &SettingsWindow,
+    revue: bool,
+    picker: &picker::Picker,
+    downloads: &downloads::Downloads,
+) {
+    window.set_revue(revue);
+    window.set_download_search("".into());
+    window.set_import_visible(false);
+    picker.close_preview(window);
+    texts::apply(window, texts::lang_of(window));
+    if window.get_picking_model() {
+        window.invoke_start_picker();
+    }
+    downloads.refresh(window);
+}
+
 fn reset_role_list(window: &SettingsWindow) {
     window.set_picking_model(false);
     window.set_adding_model(false);
@@ -506,6 +579,9 @@ fn sync_language(
     picker: &Rc<picker::Picker>,
     downloads: &Rc<downloads::Downloads>,
 ) {
+    if window.get_revue() != config.revue_theme {
+        change_collection(window, config.revue_theme, picker, downloads);
+    }
     let lang = Lang::from_tag(&config.language);
     let changed = match shared.language.lock() {
         Ok(mut guard) => {
@@ -780,6 +856,7 @@ fn apply_config_to_window(
         })
         .into(),
     );
+    window.set_active_revue(is_revue(&config.character));
     window.set_active_band(
         character
             .map(|entry| entry.band_display.as_str())
@@ -793,7 +870,8 @@ fn apply_config_to_window(
         config
             .models
             .iter()
-            .map(|entry| AboutLine {
+            .map(|entry| RoleRow {
+                revue: is_revue(&entry.character),
                 label: catalog
                     .character(&entry.character)
                     .map(|character| character.display.as_str())
@@ -1193,7 +1271,8 @@ mod tests {
                 Lang::ZhHans,
                 &[],
             ))));
-            window.set_active_models(ModelRc::new(VecModel::from(vec![AboutLine {
+            window.set_active_models(ModelRc::new(VecModel::from(vec![RoleRow {
+                revue: false,
                 label: "户山香澄".into(),
                 value: "295期 Star Trajectory".into(),
             }])));

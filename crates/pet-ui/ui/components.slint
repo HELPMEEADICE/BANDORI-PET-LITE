@@ -1,17 +1,20 @@
 import { Palette, ScrollView } from "std-widgets.slint";
 
 export global Colors {
+    in-out property <bool> revue: false;
+    out property <color> primary: revue ? #ffbd57 : #ff79a3;
+    out property <color> solid: revue ? #b52739 : #e4004f;
     out property <bool> dark: Palette.background == #1c1c1c;
-    out property <color> canvas: dark ? #1f1f1f : #f7f7f9;
-    out property <color> sidebar: dark ? #181818 : #ffffff;
-    out property <color> panel: dark ? #222022 : #ffffff;
-    out property <color> card: dark ? #303030 : #ffffff;
-    out property <color> border: dark ? #3c373e : #e4dfe5;
+    out property <color> canvas: revue ? (dark ? #211a20 : #faf5ee) : dark ? #1f1f1f : #f7f7f9;
+    out property <color> sidebar: revue ? (dark ? #191419 : #fffaf2) : dark ? #181818 : #ffffff;
+    out property <color> panel: revue ? (dark ? #292126 : #fffdf9) : dark ? #222022 : #ffffff;
+    out property <color> card: revue ? (dark ? #352b30 : #ffffff) : dark ? #303030 : #ffffff;
+    out property <color> border: revue ? (dark ? #56434a : #e5d5c3) : dark ? #3c373e : #e4dfe5;
     out property <color> text: dark ? #ffffff : #25232a;
     out property <color> muted: dark ? #a7b0bf : #687385;
-    out property <color> accent: dark ? #ff568e : #e4004f;
-    out property <color> soft: dark ? #511c32 : #ffe5ee;
-    out property <color> hover: dark ? #343036 : #f5edf1;
+    out property <color> accent: revue ? (dark ? #ffbd57 : #b52739) : dark ? #ff568e : #e4004f;
+    out property <color> soft: revue ? (dark ? #503426 : #f8e3d5) : dark ? #511c32 : #ffe5ee;
+    out property <color> hover: revue ? (dark ? #423339 : #f8efe2) : dark ? #343036 : #f5edf1;
 }
 
 // Shared timings keep feedback quick and page entrances calm. No looping animations.
@@ -95,7 +98,7 @@ export component ActionButton inherits Rectangle {
     min-width: 64px;
     vertical-stretch: 0;
     border-radius: 5px;
-    background: primary ? (touch.pressed ? #f05c8d : (touch.has-hover ? #ff8ab0 : #ff79a3)) : (touch.pressed ? Colors.soft : (touch.has-hover ? Colors.hover : Colors.card));
+    background: primary ? (touch.pressed ? Colors.primary.darker(12%) : (touch.has-hover ? Colors.primary.brighter(10%) : Colors.primary)) : (touch.pressed ? Colors.soft : (touch.has-hover ? Colors.hover : Colors.card));
     border-width: primary ? 0px : 1px;
     border-color: focus.has-focus ? Colors.accent : Colors.border;
     opacity: enabled ? 1 : 0.45;
@@ -521,7 +524,7 @@ export component NavButton inherits Rectangle {
         width: 29px;
         height: 29px;
         border-radius: 9px;
-        background: root.active ? #f00063 : root.tint.with-alpha(0.18);
+        background: root.active ? Colors.solid : root.tint.with-alpha(0.18);
         animate background {
             duration: Motion.selection;
             easing: ease-out;

@@ -283,6 +283,7 @@ impl PetApp {
         }
         self.expand_preset(&mut patch);
         let previous_language = self.config.lang();
+        let previous_revue = self.config.revue_theme;
         let level = patch.highest_apply_level();
         let path = self.paths.config();
         let outcome =
@@ -311,6 +312,17 @@ impl PetApp {
                 self.sync_models_from_roles();
                 if let Some(tray) = self.tray.as_mut() {
                     tray.set_language(self.config.lang());
+                }
+                if previous_revue != self.config.revue_theme {
+                    if let Some(tray) = &self.tray {
+                        tray.set_collection(self.config.revue_theme);
+                    }
+                    if let Ok(image) = crate::brand::icon_rgba(48, self.config.revue_theme) {
+                        let icon = winit::window::Icon::from_rgba(image.into_raw(), 48, 48).ok();
+                        for role in &self.roles {
+                            role.window.set_window_icon(icon.clone());
+                        }
+                    }
                 }
                 if self.config.lang() != previous_language {
                     info!(language = %self.config.language, "UI language changed");
@@ -665,7 +677,14 @@ impl PetApp {
                     self.config.revue_theme,
                 );
                 let _ = std::fs::create_dir_all(&folder);
-                let _ = std::process::Command::new("explorer").arg(folder).spawn();
+                let opener = if cfg!(target_os = "macos") {
+                    "open"
+                } else if cfg!(windows) {
+                    "explorer"
+                } else {
+                    "xdg-open"
+                };
+                let _ = std::process::Command::new(opener).arg(folder).spawn();
             }
             Message::ModelsChanged { characters } => {
                 self.catalog = None;
@@ -1045,7 +1064,7 @@ impl PetApp {
         // The tray is built only after the first frame so it cannot delay it.
         if self.create_tray && self.tray.is_none() {
             if let Some(sender) = self.tray_sender.take() {
-                self.tray = Tray::new(sender, self.config.lang())
+                self.tray = Tray::new(sender, self.config.lang(), self.config.revue_theme)
                     .map_err(|error| {
                         warn!(%error, "tray icon unavailable");
                         error

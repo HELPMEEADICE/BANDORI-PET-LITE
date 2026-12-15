@@ -92,6 +92,7 @@ export component ModelPicker inherits Rectangle {
     callback hover-preview(string, bool);
     callback refresh();
     callback import-model();
+    callback downloads();
     background: transparent;
 
     VerticalLayout {
@@ -161,8 +162,8 @@ export component ModelPicker inherits Rectangle {
 
             if root.stage != 2: ActionButton {
                 width: 148px;
-                text: root.t.picker-import-model-button;
-                clicked => { root.import-model(); }
+                text: Colors.revue ? root.t.nav-downloads : root.t.picker-import-model-button;
+                clicked => { if Colors.revue { root.downloads(); } else { root.import-model(); } }
             }
         }
 
@@ -191,13 +192,15 @@ export component ModelPicker inherits Rectangle {
                         accessible-label: card.display;
                         accessible-action-default => { root.choose-card(card.key); }
                         if !root.showing-characters: VerticalLayout {
-                            padding: 15px;
+                            padding: Colors.revue ? 10px : 15px;
                             padding-top: 12px;
                             spacing: 4px;
                             Body {
                                 text: card.display;
                                 font-weight: 600;
-                                height: 22px;
+                                font-size: Colors.revue ? 13px : 14px;
+                                wrap: word-wrap;
+                                height: Colors.revue ? 34px : 22px;
                             }
 
                             Hint {
@@ -208,6 +211,7 @@ export component ModelPicker inherits Rectangle {
 
                             Image {
                                 source: card.picture;
+                                colorize: Colors.revue ? Colors.accent : transparent;
                                 height: 36px;
                                 image-fit: contain;
                             }
@@ -265,7 +269,7 @@ export component ModelPicker inherits Rectangle {
                             clicked => { card-focus.focus(); root.choose-card(card.key); }
                         }
 
-                        Rectangle {
+                        if root.showing-characters || !Colors.revue: Rectangle {
                             x: parent.width - 25px;
                             y: 12px;
                             width: 13px;

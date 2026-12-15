@@ -22,6 +22,7 @@ import {
 } from "components.slint";
 
 export struct RegionRow { region: string, title: string, motion-index: int, expression-index: int }
+export struct RoleRow { label: string, value: string, revue: bool }
 export struct AboutLine { label: string, value: string }
 export struct DownloadRow {
     key: string,
@@ -38,7 +39,24 @@ export struct DownloadRow {
 
 export component SettingsWindow inherits Window {
     title: root.t.settings-title;
-    icon: @image-url("../../../assets/icons/bandori.png");
+    icon: root.revue && root.page != 3 ? @image-url("../../../assets/band_logo/revue_starlight.png") : @image-url("../../../assets/icons/bandori.png");
+    in-out property <bool> revue <=> Colors.revue;
+    in-out property <bool> revealing;
+    in-out property <image> previous-frame;
+    callback switch-collection();
+    pure callback reveal-frame(image, float, float) -> image;
+    private property <duration> reveal-start;
+    public function begin-reveal(frame: image) {
+        root.previous-frame = frame;
+        root.reveal-start = animation-tick();
+        root.revealing = true;
+    }
+    Timer {
+        running: root.revealing;
+        interval: 500ms;
+        triggered => { root.revealing = false; root.previous-frame = @image-url(""); }
+    }
+
     preferred-width: 1180px;
     preferred-height: 680px;
     min-width: 1080px;
@@ -110,7 +128,8 @@ export component SettingsWindow inherits Window {
     in property <string> picker-subtitle;
     in property <string> roles-heading;
     in property <string> first-run-banner;
-    in property <[AboutLine]> active-models;
+    in property <[RoleRow]> active-models;
+    in property <bool> active-revue;
     in property <image> portrait;
     in property <bool> has-portrait;
     in property <string> active-character-label: root.t.never-selected;
@@ -183,23 +202,59 @@ export component SettingsWindow inherits Window {
                         padding-bottom: 8px;
                         spacing: 7px;
                         height: 41px;
-                        Image {
-                            source: @image-url("../../../assets/icons/bandori.png");
-                            width: 28px;
-                            height: 32px;
-                            image-fit: contain;
-                        }
-
-                        Heading {
-                            text: root.t.nav-heading;
+                        Rectangle {
                             horizontal-stretch: 1;
+                            height: 33px;
+                            border-radius: 7px;
+                            background: brand-touch.has-hover || brand-focus.has-focus ? Colors.soft : transparent;
+                            accessible-role: button;
+                            accessible-label: root.revue ? "BanG Dream!" : "Revue Starlight";
+                            accessible-action-default => { root.switch-collection(); }
+                            Image {
+                                source: root.revue ? @image-url("../../../assets/band_logo/revue_starlight.png") : @image-url("../../../assets/icons/bandori.png");
+                                x: 1px;
+                                y: 2px;
+                                width: 28px;
+                                height: 29px;
+                                colorize: root.revue ? Colors.accent : transparent;
+                                image-fit: contain;
+                            }
+
+                            Heading {
+                                x: 36px;
+                                width: parent.width - 56px;
+                                height: parent.height;
+                                font-size: 14px;
+                                text: root.revue ? "Revue Starlight" : "BanG Dream!";
+                            }
+
+                            Image {
+                                x: parent.width - 22px;
+                                y: 8px;
+                                width: 17px;
+                                height: 17px;
+                                source: @image-url("icons/switch.svg");
+                                colorize: Colors.accent;
+                            }
+
+                            brand-focus := FocusScope {
+                                key-pressed(event) => {
+                                    if event.text == " " || event.text == "\n" { root.switch-collection(); return accept; }
+                                    return reject;
+                                }
+                            }
+
+                            brand-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { brand-focus.focus(); root.switch-collection(); }
+                            }
                         }
                     }
 
                     characters-nav := NavButton {
                         text: root.t.nav-characters;
                         icon: @image-url("icons/characters.svg");
-                        tint: #ff568e;
+                        tint: Colors.accent;
                         active: root.page == 0;
                         clicked => { root.page = 0; }
                     }
@@ -370,7 +425,7 @@ export component SettingsWindow inherits Window {
                                         }
 
                                         Body {
-                                            text: root.active-band == "" ? "" : root.t.band-prefix + root.active-band;
+                                            text: root.active-band == "" ? "" : (root.active-revue ? root.t.school-prefix : root.t.band-prefix) + root.active-band;
                                             font-size: 13px;
                                             horizontal-alignment: center;
                                         }
@@ -403,7 +458,7 @@ export component SettingsWindow inherits Window {
                                                     x: (parent.width - self.width) / 2;
                                                     y: (parent.height - self.height) / 2;
                                                     border-radius: 66px;
-                                                    background: switch-touch.pressed ? #ce0047 : (switch-touch.has-hover ? #ff79a3 : Colors.accent);
+                                                    background: switch-touch.pressed ? Colors.solid.darker(12%) : (switch-touch.has-hover ? Colors.solid.brighter(15%) : Colors.solid);
                                                     animate width, background {
                                                         duration: Motion.feedback;
                                                         easing: ease-out;
@@ -485,6 +540,7 @@ export component SettingsWindow inherits Window {
                                 preview(id) => { root.preview(id); }
                                 hover-preview(id, hovered) => { root.hover-preview(id, hovered); }
                                 refresh => { root.refresh-picker(); }
+                                downloads => { root.page = 4; }
                                 import-model => { root.import-visible = true; root.import-error = ""; }
                             }
                             if !root.picking-model: Rectangle {
@@ -588,7 +644,7 @@ export component SettingsWindow inherits Window {
                                     for item[index] in root.active-models: Rectangle {
                                         height: 50px;
                                         border-radius: 9px;
-                                        background: model-touch.has-hover ? Colors.hover : (Colors.dark ? #3c1928 : Colors.soft);
+                                        background: item.revue != root.revue ? Colors.card : model-touch.has-hover ? Colors.hover : Colors.soft;
                                         border-width: 1px;
                                         border-color: root.active-model-index == index ? Colors.accent : transparent;
                                         animate background, border-color {
@@ -597,13 +653,15 @@ export component SettingsWindow inherits Window {
                                         }
                                         accessible-role: button;
                                         accessible-label: root.t.role-select-accessible + item.label;
-                                        accessible-action-default => { root.select-model(index); }
+                                        accessible-enabled: item.revue == root.revue;
+                                        accessible-action-default => { if item.revue == root.revue { root.select-model(index); } }
                                         VerticalLayout {
                                             padding: 9px;
                                             padding-right: 30px;
                                             spacing: 4px;
                                             Body {
                                                 text: item.label;
+                                                color: item.revue == root.revue ? Colors.text : Colors.muted;
                                             }
 
                                             Hint {
@@ -613,6 +671,7 @@ export component SettingsWindow inherits Window {
                                         }
 
                                         model-touch := TouchArea {
+                                            enabled: item.revue == root.revue;
                                             width: parent.width - 30px;
                                             mouse-cursor: pointer;
                                             clicked => { root.select-model(index); }
@@ -1320,6 +1379,15 @@ export component SettingsWindow inherits Window {
                 }
             }
         }
+    }
+
+    if root.revealing: Image {
+        width: root.width;
+        height: root.height;
+        private property <float> progress: min(1, (animation-tick() - root.reveal-start) / 480ms);
+        source: root.reveal-frame(root.previous-frame, 1 - (1 - self.progress) * (1 - self.progress), root.width / 1px);
+        image-fit: fill;
+        TouchArea { }
     }
 }
 

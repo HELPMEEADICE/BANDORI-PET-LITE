@@ -55,6 +55,10 @@ impl ApplicationHandler for Scenario {
         match self.stage {
             0 => {
                 assert_eq!(self.app.role_count(), 1);
+                self.patch([(
+                    "revue_theme",
+                    serde_json::json!(pet_assets::collection::is_revue(&self.second.character)),
+                )]);
                 self.app.handle_message_for_test(Message::ModelSelect {
                     character: self.second.character.clone(),
                     costume: self.second.costume.clone(),
@@ -151,6 +155,10 @@ impl ApplicationHandler for Scenario {
                 assert_eq!(self.app.config().models, saved.models);
                 assert_eq!(self.app.config().character, saved.character);
                 assert_eq!(self.app.config().opacity, 0.8);
+                assert_eq!(
+                    self.app.config().revue_theme,
+                    pet_assets::collection::is_revue(&self.second.character)
+                );
                 self.app.request_quit();
                 self.app.about_to_wait(event_loop);
             }
@@ -167,6 +175,26 @@ impl ApplicationHandler for Scenario {
 #[test]
 #[ignore = "requires local kasumi/anon archives and a GPU; creates native windows"]
 fn add_remove_swap_and_restore_real_roles() {
+    exercise_roles(
+        "models/anon.zst",
+        "anon",
+        "casual_spring_01",
+        "school_winter_hs_1st",
+    );
+}
+
+#[test]
+#[ignore = "requires local crossover Kasumi, Re LIVE Karen and a GPU; creates native windows"]
+fn mixed_desktop_swaps_revue_costumes_and_restores() {
+    exercise_roles(
+        "revue_starlight_models/karen.zst",
+        "rs_101",
+        "1010001",
+        "1010002",
+    );
+}
+
+fn exercise_roles(package: &str, key: &str, costume: &str, other: &str) {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .try_init();
@@ -183,28 +211,20 @@ fn add_remove_swap_and_restore_real_roles() {
     ));
     std::fs::create_dir_all(root.join("models")).unwrap();
     std::fs::create_dir_all(root.join("assets")).unwrap();
-    for character in ["kasumi", "anon"] {
-        std::fs::hard_link(
-            source.join(format!("models/{character}.zst")),
-            root.join(format!("models/{character}.zst")),
-        )
-        .unwrap();
+    for file in ["models/kasumi.zst", package] {
+        let target = root.join(file);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::hard_link(source.join(file), target).unwrap();
     }
     let paths = Paths::with_root(&root);
-    let index = index::load_or_scan(&paths.models());
+    let index = index::load_collections(&paths.models());
     let catalog = Catalog::build(&paths.assets(), &index);
     let first = pet_app::role::entry_for_selection(
         "kasumi",
         catalog.find("kasumi", "live_default").unwrap(),
     );
-    let second = pet_app::role::entry_for_selection(
-        "anon",
-        catalog.find("anon", "casual_spring_01").unwrap(),
-    );
-    let alternate = pet_app::role::entry_for_selection(
-        "anon",
-        catalog.find("anon", "school_winter_hs_1st").unwrap(),
-    );
+    let second = pet_app::role::entry_for_selection(key, catalog.find(key, costume).unwrap());
+    let alternate = pet_app::role::entry_for_selection(key, catalog.find(key, other).unwrap());
     let config = Config {
         models: vec![first],
         live2d_scale: 50,

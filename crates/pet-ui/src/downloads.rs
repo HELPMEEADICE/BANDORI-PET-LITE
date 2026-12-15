@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use pet_assets::catalog::{model_packages, Catalog, ModelPackage};
+use pet_assets::collection::{archive_key, is_revue, revue_name};
 use pet_assets::download::{DownloadError, DownloadProgress, PackageDownloader};
 use pet_assets::{index, ModelIndex};
 use pet_config::Paths;
@@ -34,10 +35,7 @@ impl From<ModelIndex> for PackageIndex {
     fn from(index: ModelIndex) -> Self {
         let mut packages = Self::default();
         for (path, archive) in index.archives {
-            if let Some(key) = path
-                .strip_prefix("models/")
-                .and_then(|p| p.strip_suffix(".zst"))
-            {
+            if let Some(key) = archive_key(std::path::Path::new(&path)) {
                 packages.sizes.insert(key.to_owned(), archive.size);
             }
             if let Some(scan) = archive.result {
@@ -269,11 +267,9 @@ impl Downloads {
         let this = self.clone();
         window.on_download_package(move |key| {
             if let Some(window) = weak.upgrade() {
-                if this
-                    .packages
-                    .iter()
-                    .any(|package| package.key == key.as_str())
-                {
+                if this.packages.iter().any(|package| {
+                    package.key == key.as_str() && is_revue(&key) == window.get_revue()
+                }) {
                     this.start(&window, vec![key.to_string()]);
                 }
             }
@@ -288,7 +284,7 @@ impl Downloads {
                     .iter()
                     .filter(|package| {
                         let is_installed = index.costume_counts.contains_key(&package.key);
-                        is_installed == installed
+                        is_revue(&package.key) == window.get_revue() && is_installed == installed
                     })
                     .map(|package| package.key.clone())
                     .collect();
@@ -452,14 +448,14 @@ impl Downloads {
         let lang = texts::lang_of(window);
         let index = self.index.borrow();
         let installed = &index.costume_counts;
-        window.set_no_installed_models(installed.is_empty());
+        let matches = |key: &str| is_revue(key) == window.get_revue();
+        let count = installed.keys().filter(|key| matches(key)).count();
+        let available = self.packages.iter().filter(|p| matches(&p.key));
+        window.set_no_installed_models(count == 0);
         window.set_download_summary(
             lang.format(
                 Key::DownloadInstalledSummary,
-                &[
-                    &installed.len().to_string(),
-                    &self.packages.len().to_string(),
-                ],
+                &[&count.to_string(), &available.clone().count().to_string()],
             )
             .into(),
         );
@@ -469,10 +465,8 @@ impl Downloads {
         let custom = installed
             .keys()
             .map(String::as_str)
-            .filter(|key| !self.packages.iter().any(|package| package.key == *key));
-        let packages = self
-            .packages
-            .iter()
+            .filter(|key| matches(key) && !self.packages.iter().any(|package| package.key == *key));
+        let packages = available
             .map(|package| {
                 (
                     package.key.as_str(),
@@ -487,7 +481,7 @@ impl Downloads {
         let mut rows = Vec::new();
         for (key, display, band, available) in packages {
             if !query.is_empty()
-                && !format!("{key} {display} {band}")
+                && !format!("{key} {display} {band} {}", revue_name(key).unwrap_or(""))
                     .to_lowercase()
                     .contains(&query)
             {

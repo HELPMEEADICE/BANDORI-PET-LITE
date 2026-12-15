@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 /// by running straight out of `target/debug` during development).
 pub const ROOT_ENV: &str = "BANDORI_PET_ROOT";
 
+/// Sibling directory of the base model packages.
+pub const REVUE_DIR: &str = "revue_starlight_models";
+
 /// Directory layout of one installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
@@ -213,7 +216,13 @@ pub fn about_lines(
         ),
         (
             lang.text(pet_i18n::Key::AboutModelsDirectory).to_owned(),
-            paths.models().display().to_string(),
+            if config.revue_theme {
+                paths.root().join(REVUE_DIR)
+            } else {
+                paths.models()
+            }
+            .display()
+            .to_string(),
         ),
         (
             lang.text(pet_i18n::Key::AboutCacheDirectory).to_owned(),

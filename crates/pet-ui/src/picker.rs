@@ -8,6 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender as ChannelSender};
 use std::sync::Arc;
 
 use pet_assets::catalog::Catalog;
+use pet_assets::collection::is_revue;
 use pet_config::{Config, ModelPickerState, Paths, SettingsPatch};
 use pet_i18n::{Key, Lang};
 use pet_ipc::Message;
@@ -135,6 +136,9 @@ impl Picker {
         window.on_choose_card(move |key| {
             if let Some(window) = weak.upgrade() {
                 if window.get_showing_characters() {
+                    if is_revue(&key) != window.get_revue() {
+                        return;
+                    }
                     let preferred = (window.get_selected_character() == key)
                         .then(|| window.get_selected_costume());
                     super::populate_costumes(
@@ -210,6 +214,9 @@ impl Picker {
         let picker = self.clone();
         window.on_import_archive(move |path| {
             if let Some(window) = weak.upgrade() {
+                if window.get_revue() {
+                    return;
+                }
                 window.set_importing(true);
                 window.set_import_error("".into());
                 let _ = picker.requests.send(Request::Import(
@@ -262,6 +269,9 @@ impl Picker {
     }
 
     pub fn choose_downloaded(&self, window: &SettingsWindow, key: &str) {
+        if is_revue(key) != window.get_revue() {
+            return;
+        }
         window.set_page(0);
         window.set_adding_model(true);
         window.set_picking_model(true);
@@ -418,6 +428,7 @@ impl Picker {
         let band_label = window.get_selected_band_label();
         let (title, subtitle) = heading(
             lang,
+            window.get_revue(),
             stage,
             show_characters,
             character_label.as_str(),
@@ -473,6 +484,7 @@ impl Picker {
             let mut characters: Vec<_> = catalog
                 .search(&query)
                 .into_iter()
+                .filter(|character| is_revue(&character.key) == window.get_revue())
                 .filter(|character| {
                     (band.is_empty()
                         || catalog.bands().iter().any(|entry| {
@@ -504,7 +516,7 @@ impl Picker {
                     PickerCard {
                         key: character.key.clone().into(),
                         display: character.display.clone().into(),
-                        count_label: lang.character_count(character.costumes.len()).into(),
+                        count_label: lang.costume_count(character.costumes.len()).into(),
                         has_picture: picture.is_some(),
                         picture: picture.unwrap_or_default(),
                         favorite: state.favorite_characters.contains(&character.key),
@@ -515,6 +527,11 @@ impl Picker {
             catalog
                 .bands()
                 .iter()
+                .filter(|band| {
+                    band.characters
+                        .iter()
+                        .any(|key| is_revue(key) == window.get_revue())
+                })
                 .map(|band| PickerCard {
                     key: band.id.clone().into(),
                     display: band.display.clone().into(),
@@ -560,6 +577,12 @@ fn band_logo(paths: &Paths, id: &str, logo: &str) -> slint::Image {
     }
     // Bundled images also work when only the two executables are deployed.
     let bytes: &[u8] = match id {
+        "rs_school_0" => include_bytes!("../../../assets/band_logo/revue_school_1.png"),
+        "rs_school_1" => include_bytes!("../../../assets/band_logo/revue_school_2.png"),
+        "rs_school_2" => include_bytes!("../../../assets/band_logo/revue_school_3.png"),
+        "rs_school_3" => include_bytes!("../../../assets/band_logo/revue_school_4.png"),
+        "rs_school_4" => include_bytes!("../../../assets/band_logo/revue_school_4.png"),
+        "rs_school_5" => include_bytes!("../../../assets/band_logo/revue_school_5.png"),
         "poppin_party" => include_bytes!("../../../assets/band_logo/poppinparty.png"),
         "afterglow" => include_bytes!("../../../assets/band_logo/afterglow.png"),
         "pastel_palettes" => include_bytes!("../../../assets/band_logo/pastelpalettes.png"),
@@ -587,6 +610,7 @@ fn band_logo(paths: &Paths, id: &str, logo: &str) -> slint::Image {
 /// Title and subtitle above the picker grid for the current stage.
 fn heading(
     lang: Lang,
+    revue: bool,
     stage: i32,
     show_characters: bool,
     character: &str,
@@ -604,6 +628,11 @@ fn heading(
             lang.format(Key::PickerPickCharacterInBand, &[band])
         };
         (lang.text(Key::PickerChooseCharacter).to_owned(), subtitle)
+    } else if revue {
+        (
+            lang.text(Key::PickerChooseSchool).to_owned(),
+            lang.text(Key::PickerSchoolFirst).to_owned(),
+        )
     } else {
         (
             lang.text(Key::PickerChooseBand).to_owned(),
@@ -622,6 +651,9 @@ fn import_archive(paths: &Paths, source: &Path, lang: Lang) -> Result<Catalog, S
     }
     let scan = pet_assets::index::scan_archive(source)
         .map_err(|error| lang.format(Key::ImportUnreadable, &[&error.to_string()]))?;
+    if is_revue(&scan.character) {
+        return Err(lang.text(Key::RevueImportHint).to_owned());
+    }
     if scan.costumes.is_empty() {
         return Err(lang.text(Key::ImportNoModelFile).to_owned());
     }
@@ -666,7 +698,9 @@ mod tests {
     fn fixture_catalog() -> Catalog {
         let mut index = ModelIndex::default();
         // Deliberately unordered archive keys: the picker must follow band.json.
-        for key in ["arisa", "saaya", "rimi", "tae", "kasumi", "anon"] {
+        for key in [
+            "arisa", "saaya", "rimi", "tae", "kasumi", "anon", "rs_101", "rs_204",
+        ] {
             index.archives.insert(
                 format!("models/{key}.zst"),
                 ArchiveEntry {
@@ -687,6 +721,173 @@ mod tests {
             );
         }
         Catalog::build(Path::new("missing-test-assets"), &index)
+    }
+
+    #[test]
+    fn collection_switch_resets_selection_and_filters_every_entry_point() {
+        use super::super::{downloads::Downloads, tests, wire_collection};
+        let window = tests::test_window();
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::with_root(root.path());
+        let catalog = Rc::new(RefCell::new(fixture_catalog()));
+        let send: Sender = Rc::new(|_| true);
+        let picker = Picker::new(catalog.clone(), &paths, send.clone()).unwrap();
+        picker.wire(&window);
+        let downloads =
+            Downloads::new(&paths, ModelIndex::default(), catalog, picker.clone(), send).unwrap();
+        downloads.wire(&window);
+        wire_collection(&window, picker.clone(), downloads);
+        window.show().unwrap();
+        window.invoke_start_picker();
+        window.invoke_choose_card("poppin_party".into());
+        window.invoke_choose_card("kasumi".into());
+        assert_eq!(window.get_picker_stage(), 2);
+        tests::settle_animations(&window);
+        let old = window.window().take_snapshot().unwrap();
+        window.invoke_switch_collection();
+        assert!(window.get_revealing());
+        assert!(window.get_revue());
+        assert_eq!(window.get_picker_stage(), 0);
+        assert_eq!(window.get_picker_title(), "选择学校");
+        assert_eq!(window.get_download_rows().row_count(), 32);
+        let cards = || window.get_picker_rows().row_data(0).unwrap().cards;
+        assert_eq!(cards().row_count(), 2);
+        assert_eq!(cards().row_data(0).unwrap().key, "rs_school_0");
+        assert_eq!(cards().row_data(1).unwrap().key, "rs_school_1");
+        for (ms, name) in [(0, "before"), (150, "reveal"), (400, "schools")] {
+            i_slint_backend_testing::testing_backend::mock_elapsed_time(ms);
+            let shot = window.window().take_snapshot().unwrap();
+            if name == "reveal" {
+                // The new sidebar is exposed, but the far corner is still covered.
+                assert_ne!(shot.as_slice()[0], old.as_slice()[0]);
+                assert_eq!(shot.as_slice().last(), old.as_slice().last());
+            }
+            if let Ok(directory) = std::env::var("BANDORI_UI_QA_DIR") {
+                std::fs::create_dir_all(&directory).unwrap();
+                image::save_buffer(
+                    Path::new(&directory).join(format!("{name}.png")),
+                    shot.as_bytes(),
+                    shot.width(),
+                    shot.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+        }
+        assert!(!window.get_revealing());
+        picker.choose_downloaded(&window, "anon");
+        assert_eq!(window.get_picker_stage(), 0);
+        window.set_search("kasumi".into());
+        window.invoke_refresh_picker();
+        assert_eq!(window.get_picker_rows().row_count(), 0);
+        window.set_search("Karen".into());
+        window.invoke_refresh_picker();
+        assert_eq!(cards().row_data(0).unwrap().key, "rs_101");
+        window.set_search("".into());
+        picker.state.borrow_mut().favorite_characters = vec!["kasumi".into(), "rs_204".into()];
+        window.set_character_filter(2);
+        window.invoke_refresh_picker();
+        assert_eq!(cards().row_count(), 1);
+        assert_eq!(cards().row_data(0).unwrap().key, "rs_204");
+        window.invoke_switch_collection();
+        assert!(!window.get_revue());
+        assert!(window
+            .get_download_rows()
+            .iter()
+            .all(|row| !is_revue(&row.key)));
+        window.set_character_filter(2);
+        window.invoke_refresh_picker();
+        assert_eq!(cards().row_count(), 1);
+        assert_eq!(cards().row_data(0).unwrap().key, "kasumi");
+    }
+
+    #[test]
+    #[ignore = "requires all 32 Re LIVE packages and the ten Bandori crossover packages"]
+    fn installed_revue_and_crossover_models_load_with_neutral_motion() {
+        let paths = Paths::with_root(std::env::var_os("BANDORI_PET_TEST_ROOT").unwrap());
+        let index = pet_assets::index::load_collections(&paths.models());
+        let catalog = Catalog::build(&paths.assets(), &index);
+        let root = tempfile::tempdir().unwrap();
+        let cache = pet_assets::ModelCache::new(root.path(), paths.models());
+        let mut actors = 0;
+        let mut crossover = 0;
+        for actor in catalog.characters() {
+            let revue = is_revue(&actor.key);
+            if revue {
+                actors += 1;
+            }
+            for (i, costume) in actor.costumes.iter().enumerate() {
+                if costume.id.starts_with("relive_") {
+                    assert!(!revue);
+                    crossover += 1;
+                } else if !revue || i != 0 {
+                    continue;
+                }
+                let model = cache.resolve(&costume.path).unwrap();
+                let mut handle =
+                    pet_live2d::ModelHandle::load_without_textures(&model.model_path).unwrap();
+                assert_eq!(
+                    handle.info().default_motion_group(),
+                    Some("Normal1"),
+                    "{}",
+                    costume.path
+                );
+                assert!(handle.play_motion("Normal1"), "{}", costume.path);
+                handle.update(1.0 / 60.0);
+                assert!(!handle.meshes().is_empty());
+            }
+        }
+        assert_eq!((actors, crossover), (32, 15));
+
+        let window = super::super::tests::test_window();
+        window.set_revue(true);
+        texts::apply(&window, Lang::ZhHans);
+        let mut config = Config {
+            revue_theme: true,
+            ..Config::default()
+        };
+        for (key, id) in [("kasumi", "live_default"), ("rs_101", "1010001")] {
+            let costume = catalog.find(key, id).unwrap();
+            config.models.push(pet_config::ModelEntry::new(
+                key,
+                id,
+                &costume.path,
+                costume.format,
+            ));
+        }
+        config.normalize_models();
+        super::super::apply_config_to_window(
+            &window,
+            &config,
+            &Default::default(),
+            &paths,
+            &catalog,
+        );
+        window.set_status("".into());
+        let picker =
+            Picker::new(Rc::new(RefCell::new(catalog)), &paths, Rc::new(|_| true)).unwrap();
+        picker.wire(&window);
+        window.show().unwrap();
+        window.invoke_start_picker();
+        let rows = window.get_picker_rows();
+        assert_eq!(rows.row_count(), 2);
+        assert_eq!(
+            rows.iter().map(|row| row.cards.row_count()).sum::<usize>(),
+            6
+        );
+        super::super::tests::settle_animations(&window);
+        if let Ok(directory) = std::env::var("BANDORI_UI_QA_DIR") {
+            std::fs::create_dir_all(&directory).unwrap();
+            let shot = window.window().take_snapshot().unwrap();
+            image::save_buffer(
+                Path::new(&directory).join("revue-starlight.png"),
+                shot.as_bytes(),
+                shot.width(),
+                shot.height(),
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
     }
 
     #[test]
