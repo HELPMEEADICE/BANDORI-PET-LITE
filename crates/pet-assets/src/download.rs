@@ -476,7 +476,31 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads a 42 MB public model to a temporary directory"]
+    #[ignore = "downloads public Re LIVE and Bandori packages to a temporary directory"]
+    fn public_revue_and_bandori_crossover_packages_are_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let downloader = PackageDownloader::new().unwrap();
+        for key in ["rs_101", "kasumi"] {
+            downloader
+                .download(key, &models, &AtomicBool::new(false), |_| {})
+                .unwrap();
+        }
+        let index = crate::index::load_collections(&models);
+        let catalog = crate::Catalog::build(dir.path(), &index);
+        let karen = catalog.find("rs_101", "1010001").unwrap();
+        assert_eq!(
+            karen.path,
+            "revue_starlight_models/karen.zst::1010001/model.model3.json"
+        );
+        assert_eq!(karen.format, pet_config::ModelFormat::Moc3);
+        let outfit = catalog.find("kasumi", "relive_805001").unwrap();
+        assert!(outfit.path.starts_with("models/kasumi.zst::"));
+        assert!(outfit.display.contains("Re LIVE!"));
+    }
+
+    #[test]
+    #[ignore = "downloads a public model to a temporary directory"]
     fn downloads_public_model_and_discovers_its_costumes() {
         let dir = tempfile::tempdir().unwrap();
         PackageDownloader::new()
