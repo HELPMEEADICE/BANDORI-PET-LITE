@@ -402,6 +402,13 @@ impl Moc3Adapter {
         self.expressions.active_expression_count()
     }
 
+    /// Return to the base pose without cancelling a separate expression.
+    pub fn stop_motion(&mut self) {
+        if self.player.take().is_some() {
+            self.begin_pose_fade();
+        }
+    }
+
     /// Stops motions and expressions, fading the current pose out.
     pub fn stop_motions(&mut self) {
         self.begin_pose_fade();

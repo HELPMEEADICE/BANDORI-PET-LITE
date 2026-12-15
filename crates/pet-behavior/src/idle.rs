@@ -157,7 +157,7 @@ impl IdlePlanner {
 
         let day_of_year = day_of_year(ctx.now);
         let kind = self.context_kind(ctx, day_of_year);
-        if kind != AmbientKind::None {
+        if idle_enabled && kind != AmbientKind::None {
             if ctx.now - self.last_ambient_at < Self::AMBIENT_COOLDOWN_SECS {
                 return None;
             }
@@ -177,7 +177,7 @@ impl IdlePlanner {
             });
         }
 
-        if !random_enabled && !idle_enabled {
+        if !random_enabled {
             return None;
         }
         if ctx.now - self.last_ambient_at < Self::AMBIENT_COOLDOWN_SECS {
@@ -295,6 +295,17 @@ mod tests {
             planner.context_kind(&context(4.0, 10.0, 15, &motions, &expressions), 1),
             AmbientKind::None
         );
+    }
+
+    #[test]
+    fn idle_only_does_not_repeat_normal_gestures() {
+        let motions = ["Normal1".to_owned(), "Greet1".to_owned()];
+        let mut planner = IdlePlanner::default();
+        let mut rng = Rng::seeded(4);
+        for now in [0.0, 5.0, 190.0, 375.0] {
+            let ctx = context(now, now, 12, &motions, &[]);
+            assert!(planner.tick(&ctx, &mut rng, false, true).is_none());
+        }
     }
 
     #[test]

@@ -862,6 +862,13 @@ impl Role {
             Command::PlayMotion(group) => {
                 tracing::debug!(motion = %group, "play motion");
                 if group.is_empty() {
+                    // Re LIVE's Normal clips are gestures, not a resting pose.
+                    if pet_assets::collection::is_revue(&self.character) {
+                        if let ModelHandle::Moc3(model) = &mut self.model {
+                            model.stop_motion();
+                            return;
+                        }
+                    }
                     if let Some(default) = self.info().default_motion_group() {
                         let default = default.to_owned();
                         self.model.play_motion(&default);

@@ -32,6 +32,22 @@ pub(crate) fn moc2_face_height(model: &Moc2RuntimeModel) -> Option<f32> {
 pub(crate) fn moc3_face_height(model: &RuntimeModel, model_dir: &Path) -> Option<f32> {
     let runtime = model.runtime();
     let manifest = runtime.model();
+    // Re LIVE ships no display info. Measure the face itself, excluding
+    // separately drawn cheeks, hair and expression shadows.
+    if manifest.display_info().is_none() {
+        return mesh_height(
+            runtime
+                .drawable_ids()
+                .iter()
+                .zip(runtime.meshes())
+                .filter_map(|(id, mesh)| {
+                    let base = id
+                        .trim_start_matches('_')
+                        .trim_end_matches(|c: char| c.is_ascii_digit());
+                    base.eq_ignore_ascii_case("face").then_some(mesh)
+                }),
+        );
+    }
     let cdi_path = model_dir.join(manifest.display_info()?);
     let cdi = Cdi3::from_json_str(&std::fs::read_to_string(cdi_path).ok()?).ok()?;
     let bytes = std::fs::read(model_dir.join(manifest.moc())).ok()?;

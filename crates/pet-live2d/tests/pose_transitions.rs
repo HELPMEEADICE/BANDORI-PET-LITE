@@ -189,3 +189,26 @@ fn clearing_an_expression_fades_it_out() {
     assert!(peak < SNAP, "the face snapped: {peak:.4} in one frame");
     assert!(fade_frames > 1, "the expression popped instead of fading");
 }
+
+#[test]
+fn revue_face_and_one_shot_motion() {
+    let Some(path) = std::env::var_os("BANDORI_PET_TEST_REVUE") else {
+        return;
+    };
+    let mut model =
+        pet_live2d::ModelHandle::load_without_textures(std::path::Path::new(&path)).unwrap();
+    let face = model.face_height().expect("Re LIVE face drawable");
+    assert!(face > 0.0);
+    assert!(model.play_motion("Normal1"));
+    assert!(!model.is_motion_finished());
+    for _ in 0..60 {
+        assert!(model.update(0.1));
+    }
+    assert!(model.is_motion_finished());
+    assert!(model.play_motion("Normal1"));
+    let pet_live2d::ModelHandle::Moc3(model) = &mut model else {
+        unreachable!()
+    };
+    model.stop_motion();
+    assert!(model.is_motion_finished());
+}
