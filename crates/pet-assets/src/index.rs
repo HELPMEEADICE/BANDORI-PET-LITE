@@ -11,6 +11,7 @@ use pet_config::ModelFormat;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::collection;
 use crate::virtual_path::normalize_member;
 use crate::{ARCHIVE_EXTENSION, ARCHIVE_INDEX_MEMBER, MODEL_INDEX_FILE};
 
@@ -149,6 +150,14 @@ pub enum ModelIndexError {
     },
 }
 
+/// Each collection owns a separate on-disk index. The runtime sees both.
+pub fn load_collections(models_dir: &Path) -> ModelIndex {
+    let mut index = load_or_scan(models_dir);
+    let revue = load_or_scan(&collection::models_dir(models_dir, true));
+    index.archives.extend(revue.archives);
+    index
+}
+
 /// Scans every `*.zst` under `models_dir`, reusing cached entries.
 pub fn load_or_scan(models_dir: &Path) -> ModelIndex {
     let cache_path = models_dir.join(MODEL_INDEX_FILE);
@@ -168,7 +177,7 @@ pub fn load_or_scan(models_dir: &Path) -> ModelIndex {
                     .extension()
                     .map(|extension| extension.eq_ignore_ascii_case(ARCHIVE_EXTENSION))
                     .unwrap_or(false);
-                if !is_archive {
+                if !is_archive || collection::archive_key(&path).is_none() {
                     continue;
                 }
                 let Some(key) = archive_key(root, &path) else {
@@ -276,10 +285,14 @@ fn stat(path: &Path) -> Option<(u64, u128)> {
 
 /// Reads one archive and derives its character + costume list.
 pub fn scan_archive(archive: &Path) -> Result<ArchiveScan, ModelIndexError> {
-    let stem = archive
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let stem = collection::archive_key(archive).ok_or_else(|| ModelIndexError::NoModel {
+        path: archive.to_owned(),
+    })?;
+    let directory = if collection::is_revue(stem) {
+        collection::REVUE_DIR
+    } else {
+        "models"
+    };
     let file_prefix = archive
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -327,13 +340,13 @@ pub fn scan_archive(archive: &Path) -> Result<ArchiveScan, ModelIndexError> {
         .into_iter()
         .map(|(id, (member, format))| CostumeEntry {
             id,
-            path: format!("models/{file_prefix}::{member}"),
+            path: format!("{directory}/{file_prefix}::{member}"),
             format,
         })
         .collect();
 
     Ok(ArchiveScan {
-        character: stem,
+        character: stem.to_owned(),
         costumes,
     })
 }
@@ -440,6 +453,48 @@ mod tests {
         let mut file = encoder.finish().unwrap();
         file.flush().unwrap();
         archive_path
+    }
+
+    #[test]
+    fn same_named_archives_keep_independent_identities_caches_and_portraits() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let revue = dir.path().join(collection::REVUE_DIR);
+        let cache = crate::ModelCache::new(dir.path().join("cache"), &models);
+        for (folder, content) in [(&models, "base"), (&revue, "dlc")] {
+            fs::create_dir_all(folder).unwrap();
+            write_archive(
+                folder,
+                "maya",
+                &[("stage/model.json", content), ("character.png", content)],
+                None,
+            );
+        }
+        write_archive(&revue, "unknown", &[("stage/model.json", "ignore")], None);
+        let index = load_collections(&models);
+        assert_eq!(index.characters(), ["maya", "rs_105"]);
+        assert_eq!(index, load_collections(&models));
+        let catalog = crate::Catalog::build(dir.path(), &index);
+        assert_eq!(catalog.character("rs_105").unwrap().band_id, "rs_school_0");
+        let mut results = Vec::new();
+        for (key, folder, expected) in [("maya", &models, "base"), ("rs_105", &revue, "dlc")] {
+            let path = &catalog.find(key, "stage").unwrap().path;
+            let model = cache.resolve(path).unwrap();
+            let portrait = cache
+                .extract_portrait(&folder.join("maya.zst"), key)
+                .unwrap()
+                .unwrap();
+            results.push((model.model_path, portrait, expected));
+        }
+        for (model, portrait, expected) in results {
+            assert_eq!(fs::read_to_string(model).unwrap(), expected);
+            assert_eq!(fs::read_to_string(portrait).unwrap(), expected);
+        }
+        fs::remove_file(revue.join("maya.zst")).unwrap();
+        assert!(cache
+            .resolve(&catalog.find("rs_105", "stage").unwrap().path)
+            .is_err());
+        assert_eq!(load_collections(&models).characters(), ["maya"]);
     }
 
     #[test]

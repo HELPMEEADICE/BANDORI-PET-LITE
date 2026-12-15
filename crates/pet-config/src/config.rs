@@ -374,6 +374,8 @@ pub struct Config {
     pub language: String,
     /// Settings-window theme.
     pub dark_theme: DarkTheme,
+    /// Active picker and download collection, independent of the desktop roles.
+    pub revue_theme: bool,
 
     /// Target frame rate (30–240).
     pub fps: u32,
@@ -443,6 +445,7 @@ impl Default for Config {
             costume: String::new(),
             language: "zh_CN".to_owned(),
             dark_theme: DarkTheme::System,
+            revue_theme: false,
 
             fps: 120,
             show_fps: false,

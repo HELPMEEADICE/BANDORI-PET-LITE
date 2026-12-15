@@ -135,7 +135,7 @@ impl PetApp {
 
     /// Scans `models/*.zst` and joins it with `band.json` / `outfit.json`.
     fn scan_catalog(paths: &Paths) -> Catalog {
-        let index = index::load_or_scan(&paths.models());
+        let index = index::load_collections(&paths.models());
         let catalog = Catalog::build(&paths.assets(), &index);
         info!(
             characters = catalog.len(),
@@ -172,9 +172,16 @@ impl PetApp {
         if self.config.needs_model_selection() {
             let preferred_character = self.config.character.clone();
             let preferred_costume = self.config.costume.clone();
+            let revue = self.config.revue_theme;
             let catalog = self.ensure_catalog();
             let default_entry = catalog
                 .character(&preferred_character)
+                .or_else(|| {
+                    catalog
+                        .characters()
+                        .iter()
+                        .find(|c| pet_assets::collection::is_revue(&c.key) == revue)
+                })
                 .or_else(|| catalog.characters().first())
                 .and_then(|character| {
                     character
@@ -194,6 +201,7 @@ impl PetApp {
                 return false;
             };
             self.config.models.push(entry);
+            self.config.revue_theme = pet_assets::collection::is_revue(&character);
             self.config.character = character;
             self.config.costume = costume;
             self.config_dirty = true;
@@ -652,7 +660,10 @@ impl PetApp {
                 ]));
             }
             Message::OpenModelFolder => {
-                let folder = self.paths.models();
+                let folder = pet_assets::collection::models_dir(
+                    &self.paths.models(),
+                    self.config.revue_theme,
+                );
                 let _ = std::fs::create_dir_all(&folder);
                 let _ = std::process::Command::new("explorer").arg(folder).spawn();
             }

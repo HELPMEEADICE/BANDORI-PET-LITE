@@ -72,6 +72,15 @@ impl ModelInfo {
         self.motion_groups
             .iter()
             .find(|group| group.to_ascii_lowercase().contains("idle"))
+            .or_else(|| {
+                // Re LIVE models (including the Bandori crossover costumes)
+                // name their neutral clips Normal1/Normal2, in arbitrary order.
+                ["Normal1", "Normal2"].iter().find_map(|name| {
+                    self.motion_groups
+                        .iter()
+                        .find(|group| group.eq_ignore_ascii_case(name))
+                })
+            })
             .or_else(|| self.motion_groups.first())
             .map(String::as_str)
     }

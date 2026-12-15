@@ -81,8 +81,7 @@ pub struct ModelPackage {
 /// Download catalog in the same band/member order as the character picker.
 /// Bundled metadata also makes this available in a fresh installation.
 pub fn model_packages(assets_dir: &Path) -> Vec<ModelPackage> {
-    let bands = read_bands(&assets_dir.join("band.json"));
-    let mut outfits = read_outfits(&assets_dir.join("outfit.json"));
+    let (bands, mut outfits) = metadata(assets_dir);
     let mut packages = Vec::new();
     for band in bands {
         for key in band.characters {
@@ -114,8 +113,7 @@ pub fn model_packages(assets_dir: &Path) -> Vec<ModelPackage> {
 impl Catalog {
     /// Builds a catalog from the scanned index plus the two JSON metadata files.
     pub fn build(assets_dir: &Path, index: &ModelIndex) -> Self {
-        let bands = read_bands(&assets_dir.join("band.json"));
-        let outfits = read_outfits(&assets_dir.join("outfit.json"));
+        let (bands, outfits) = metadata(assets_dir);
 
         let mut characters: BTreeMap<String, CatalogCharacter> = BTreeMap::new();
         for (_, scan, costume) in index.costumes() {
@@ -278,6 +276,8 @@ impl Catalog {
             .iter()
             .filter(|character| {
                 character.key.to_lowercase().contains(&needle)
+                    || crate::collection::revue_name(&character.key)
+                        .is_some_and(|name| name.contains(&needle))
                     || character.display.to_lowercase().contains(&needle)
                     || character.band_display.to_lowercase().contains(&needle)
             })
@@ -327,46 +327,47 @@ struct OutfitCharacter {
     costumes: BTreeMap<String, String>,
 }
 
-fn read_bands(path: &Path) -> Vec<Band> {
-    match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str::<BandFile>(&raw)
-            .map(|file| file.bands)
-            .unwrap_or_else(|error| {
-                warn!(path = %path.display(), %error, "band.json unparsable");
-                bundled_bands()
-            }),
-        Err(error) => {
-            tracing::debug!(path = %path.display(), %error, "using bundled band.json");
-            bundled_bands()
+fn metadata(assets: &Path) -> (Vec<Band>, BTreeMap<String, OutfitCharacter>) {
+    fn load<T: serde::de::DeserializeOwned>(path: &Path, bundled: &str) -> T {
+        if let Ok(raw) = fs::read_to_string(path) {
+            match serde_json::from_str(&raw) {
+                Ok(data) => return data,
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "invalid catalog, using bundled metadata")
+                }
+            }
         }
+        serde_json::from_str(bundled).expect("bundled catalog must be valid")
     }
-}
 
-fn read_outfits(path: &Path) -> BTreeMap<String, OutfitCharacter> {
-    match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str::<OutfitFile>(&raw)
-            .map(|file| file.characters)
-            .unwrap_or_else(|error| {
-                warn!(path = %path.display(), %error, "outfit.json unparsable");
-                bundled_outfits()
-            }),
-        Err(error) => {
-            tracing::debug!(path = %path.display(), %error, "using bundled outfit.json");
-            bundled_outfits()
-        }
+    macro_rules! read {
+        ($name:literal, $ty:ty) => {
+            load::<$ty>(
+                &assets.join($name),
+                include_str!(concat!("../../../assets/", $name)),
+            )
+        };
     }
-}
-
-fn bundled_bands() -> Vec<Band> {
-    serde_json::from_str::<BandFile>(include_str!("../../../assets/band.json"))
-        .expect("bundled band.json must be valid")
-        .bands
-}
-
-fn bundled_outfits() -> BTreeMap<String, OutfitCharacter> {
-    serde_json::from_str::<OutfitFile>(include_str!("../../../assets/outfit.json"))
-        .expect("bundled outfit.json must be valid")
-        .characters
+    let mut bands = read!("band.json", BandFile).bands;
+    let mut outfits = read!("outfit.json", OutfitFile).characters;
+    let mut schools = read!("revue_starlight_band.json", BandFile).bands;
+    let revue = read!("revue_starlight_outfit.json", OutfitFile).characters;
+    for band in &mut bands {
+        band.characters
+            .retain(|key| !crate::collection::is_revue(key));
+    }
+    for school in &mut schools {
+        school
+            .characters
+            .retain(|key| crate::collection::is_revue(key));
+    }
+    bands.extend(schools);
+    outfits.extend(
+        revue
+            .into_iter()
+            .filter(|(key, _)| crate::collection::is_revue(key)),
+    );
+    (bands, outfits)
 }
 
 #[cfg(test)]

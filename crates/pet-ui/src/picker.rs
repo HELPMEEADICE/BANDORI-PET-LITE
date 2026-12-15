@@ -652,7 +652,7 @@ fn import_archive(paths: &Paths, source: &Path, lang: Lang) -> Result<Catalog, S
     }
     Ok(Catalog::build(
         &paths.assets(),
-        &pet_assets::index::load_or_scan(&paths.models()),
+        &pet_assets::index::load_collections(&paths.models()),
     ))
 }
 

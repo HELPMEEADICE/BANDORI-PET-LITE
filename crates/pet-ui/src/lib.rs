@@ -64,7 +64,7 @@ pub fn run(pipe: &str, paths: &Paths) -> Result<(), UiError> {
     creating_popup.set(false);
     let radial_controller = radial::Controller::new(&radial);
     let radial_weak = radial.as_weak();
-    let index = pet_assets::index::load_or_scan(&paths.models());
+    let index = pet_assets::index::load_collections(&paths.models());
     let catalog = Rc::new(RefCell::new(Catalog::build(&paths.assets(), &index)));
     info!(
         characters = catalog.borrow().len(),

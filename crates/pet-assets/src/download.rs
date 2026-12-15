@@ -10,11 +10,15 @@ use std::time::{Duration, Instant};
 
 use reqwest::Client;
 
+use crate::collection;
 use crate::virtual_path::normalize_member;
 
 /// Same model source as BANDORI-PET-REV's ModelPackageDownloadWorker.
 pub const MODEL_PACKAGE_BASE_URL: &str =
     "https://modelscope.cn/datasets/HELPMEEADICE/BanG-Dream-Live2D/resolve/master/models";
+
+pub const REVUE_PACKAGE_BASE_URL: &str =
+    "https://modelscope.cn/datasets/HELPMEEADICE/Revue-Starlight-Live2D/resolve/master/models";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DownloadError {
@@ -87,6 +91,7 @@ pub struct DownloadProgress {
 pub struct PackageDownloader {
     client: Client,
     base_url: String,
+    revue_url: String,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -103,6 +108,7 @@ impl PackageDownloader {
                 .read_timeout(Duration::from_secs(30))
                 .build()?,
             base_url: base_url.trim_end_matches('/').to_owned(),
+            revue_url: REVUE_PACKAGE_BASE_URL.into(),
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
@@ -127,12 +133,15 @@ impl PackageDownloader {
                 return Err(DownloadError::InvalidKey(key.into()));
             }
             check_cancelled(cancelled)?;
-            fs::create_dir_all(models_dir)?;
-            let target = models_dir.join(format!("{key}.zst"));
-            let request = self
-                .client
-                .get(format!("{}/{key}.zst", self.base_url))
-                .send();
+            let revue = collection::revue_name(key);
+            let models_dir = collection::models_dir(models_dir, revue.is_some());
+            fs::create_dir_all(&models_dir)?;
+            let target = models_dir.join(format!("{}.zst", revue.unwrap_or(key)));
+            let url = match revue {
+                Some(name) => format!("{}/{name}.zst?view=false", self.revue_url),
+                None => format!("{}/{key}.zst", self.base_url),
+            };
+            let request = self.client.get(url).send();
             let mut response = cancellable(request, cancelled).await?.error_for_status()?;
             let total = response.content_length().filter(|size| *size > 0);
             // Unique temporary files also prevent two UI instances sharing a .part.
@@ -303,6 +312,27 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .ends_with(".part")));
+    }
+
+    #[test]
+    fn revue_download_uses_given_name_and_separate_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, handle) = server(model_archive(), 200, 0);
+        let mut downloader = PackageDownloader::new().unwrap();
+        downloader.revue_url = url;
+        let models = dir.path().join("models");
+        let path = downloader
+            .download("rs_204", &models, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        assert_eq!(path, dir.path().join("revue_starlight_models/rui.zst"));
+        assert!(handle
+            .join()
+            .unwrap()
+            .starts_with("GET /models/rui.zst?view=false "));
+        assert_eq!(
+            crate::index::load_collections(&models).characters(),
+            ["rs_204"]
+        );
     }
 
     #[test]

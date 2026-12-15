@@ -59,6 +59,7 @@ pub fn apply_level_for(key: &str) -> ApplyLevel {
         | "game_topmost"
         | "hide_live2d_model"
         | "dark_theme"
+        | "revue_theme"
         | "language"
         | "move_all_roles_together"
         | "auto_start"

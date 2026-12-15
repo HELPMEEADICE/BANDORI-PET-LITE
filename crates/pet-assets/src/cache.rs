@@ -116,6 +116,10 @@ impl ModelCache {
         if raw.is_absolute() {
             return raw;
         }
+        if raw.starts_with(crate::collection::REVUE_DIR) {
+            // Never fall back to a same-named base archive when the DLC is missing.
+            return self.models_root.with_file_name(raw);
+        }
         let relative = model_path
             .archive
             .replace('\\', "/")
@@ -149,12 +153,10 @@ impl ModelCache {
                 archive.display()
             )));
         }
-        let stem = archive
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().to_string())
+        let stem = crate::collection::archive_key(&archive)
             .ok_or_else(|| CacheError::Path(spec.to_owned()))?;
         let (size, mtime_ns) = archive_stamp(&archive)?;
-        let target_dir = self.cache_root.join(&stem).join(costume);
+        let target_dir = self.cache_root.join(stem).join(costume);
 
         let stamp_path = target_dir.join(STAMP_FILE);
         let expected = Stamp {
@@ -175,7 +177,7 @@ impl ModelCache {
             self.extract_prefix(
                 &archive,
                 &format!("{costume}/"),
-                &self.cache_root.join(&stem),
+                &self.cache_root.join(stem),
             )?;
             write_json(&stamp_path, &expected)?;
             info!(
@@ -225,12 +227,10 @@ impl ModelCache {
     pub fn extract_member(&self, spec: &str) -> Result<PathBuf, CacheError> {
         let model_path =
             ModelPath::parse(spec).map_err(|error| CacheError::Path(error.to_string()))?;
-        let archive = model_path.archive_path(&self.models_root);
-        let stem = archive
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().to_string())
+        let archive = self.archive_path(&model_path);
+        let stem = crate::collection::archive_key(&archive)
             .ok_or_else(|| CacheError::Path(spec.to_owned()))?;
-        let target = self.cache_root.join(&stem).join(&model_path.member);
+        let target = self.cache_root.join(stem).join(&model_path.member);
         let (size, mtime_ns) = archive_stamp(&archive)?;
         let stamp_path = target.with_extension("member-stamp.json");
         let expected = Stamp {
@@ -241,7 +241,7 @@ impl ModelCache {
         if target.exists() && read_json::<Stamp>(&stamp_path).as_ref() == Some(&expected) {
             return Ok(target);
         }
-        self.extract_prefix(&archive, &model_path.member, &self.cache_root.join(&stem))?;
+        self.extract_prefix(&archive, &model_path.member, &self.cache_root.join(stem))?;
         if !target.exists() {
             return Err(CacheError::MissingMember {
                 archive: archive.display().to_string(),
@@ -260,10 +260,9 @@ impl ModelCache {
         character: &str,
     ) -> Result<Option<PathBuf>, CacheError> {
         let archive = self.models_root.join(archive);
-        let name = archive
-            .file_name()
+        let name = crate::collection::archive_key(&archive)
             .ok_or_else(|| CacheError::Path(archive.display().to_string()))?;
-        let directory = self.cache_root.join(name);
+        let directory = self.cache_root.join(format!("{name}.zst"));
         let stamp_path = directory.join(".portrait.json");
         let stamp = archive_stamp(&archive)?;
         let character =

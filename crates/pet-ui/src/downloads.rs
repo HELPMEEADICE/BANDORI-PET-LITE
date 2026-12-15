@@ -155,7 +155,7 @@ impl Downloads {
                 while let Ok(request) = receiver.recv() {
                     match request {
                         Request::Scan => {
-                            let index = index::load_or_scan(&paths.models());
+                            let index = index::load_collections(&paths.models());
                             let catalog = Catalog::build(&paths.assets(), &index);
                             if events.send(Event::Catalog(index.into(), catalog)).is_err() {
                                 break;
@@ -194,7 +194,7 @@ impl Downloads {
                                 match result {
                                     Ok(_) => {
                                         done += 1;
-                                        let index = index::load_or_scan(&paths.models());
+                                        let index = index::load_collections(&paths.models());
                                         let catalog = Catalog::build(&paths.assets(), &index);
                                         if events
                                             .send(Event::Installed(key, index.into(), catalog))
