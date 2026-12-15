@@ -22,6 +22,7 @@ enum Request {
     Preview(u64, String, String),
     Import(PathBuf, Lang),
 }
+
 enum ResultItem {
     Portrait(String, Option<PathBuf>),
     Preview(u64, String, Result<PathBuf, String>),
@@ -342,10 +343,10 @@ impl Picker {
         let mut refresh = false;
         while let Ok(result) = self.results.try_recv() {
             match result {
-                ResultItem::Portrait(character, path) => {
-                    if let Some(picture) =
-                        path.and_then(|path| slint::Image::load_from_path(&path).ok())
-                    {
+                ResultItem::Portrait(character, portrait) => {
+                    let picture =
+                        portrait.and_then(|path| slint::Image::load_from_path(&path).ok());
+                    if let Some(picture) = picture {
                         if is_active(&character) {
                             window.set_portrait(picture.clone());
                             window.set_has_portrait(true);
@@ -600,6 +601,10 @@ fn band_logo(paths: &Paths, id: &str, logo: &str) -> slint::Image {
     let Ok(pixels) = image::load_from_memory(bytes).map(|image| image.into_rgba8()) else {
         return slint::Image::default();
     };
+    slint_image(&pixels)
+}
+
+fn slint_image(pixels: &image::RgbaImage) -> slint::Image {
     slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
         pixels.as_raw(),
         pixels.width(),
@@ -744,7 +749,26 @@ mod tests {
         assert_eq!(window.get_picker_stage(), 2);
         tests::settle_animations(&window);
         let old = window.window().take_snapshot().unwrap();
-        window.invoke_switch_collection();
+        let click = |x| {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let position = slint::LogicalPosition::new(x, 30.);
+            let button = PointerEventButton::Left;
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        click(75.);
+        assert!(
+            !window.get_revue(),
+            "the navigation heading is not a switch"
+        );
+        click(29.);
         assert!(window.get_revealing());
         assert!(window.get_revue());
         assert_eq!(window.get_picker_stage(), 0);
@@ -839,11 +863,21 @@ mod tests {
         }
         assert_eq!((actors, crossover), (32, 15));
 
+        let costume = catalog.find("rs_101", "1010001").unwrap();
+        let (archive, _) = costume.path.split_once("::").unwrap();
+        let archive = paths.root().join(archive);
+        let portrait = cache
+            .extract_member(&format!("{}::character.png", archive.display()))
+            .unwrap();
+        let expected_size = image::image_dimensions(portrait).unwrap();
+
         let window = super::super::tests::test_window();
         window.set_revue(true);
         texts::apply(&window, Lang::ZhHans);
         let mut config = Config {
             revue_theme: true,
+            character: "rs_101".into(),
+            costume: "1010001".into(),
             ..Config::default()
         };
         for (key, id) in [("kasumi", "live_default"), ("rs_101", "1010001")] {
@@ -868,6 +902,29 @@ mod tests {
             Picker::new(Rc::new(RefCell::new(catalog)), &paths, Rc::new(|_| true)).unwrap();
         picker.wire(&window);
         window.show().unwrap();
+        picker.update_config(&window, &config);
+        for _ in 0..100 {
+            picker.poll(&window, |key| key == config.character);
+            if window.get_has_portrait() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let size = window.get_portrait().size();
+        assert_eq!((size.width, size.height), expected_size);
+        super::super::tests::settle_animations(&window);
+        if let Ok(directory) = std::env::var("BANDORI_UI_QA_DIR") {
+            std::fs::create_dir_all(&directory).unwrap();
+            let shot = window.window().take_snapshot().unwrap();
+            image::save_buffer(
+                Path::new(&directory).join("revue-portrait.png"),
+                shot.as_bytes(),
+                shot.width(),
+                shot.height(),
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
         window.invoke_start_picker();
         let rows = window.get_picker_rows();
         assert_eq!(rows.row_count(), 2);

@@ -202,41 +202,15 @@ export component SettingsWindow inherits Window {
                         padding-bottom: 8px;
                         spacing: 7px;
                         height: 41px;
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            height: 33px;
-                            border-radius: 7px;
-                            background: brand-touch.has-hover || brand-focus.has-focus ? Colors.soft : transparent;
+                        brand-logo := Image {
+                            source: root.revue ? @image-url("../../../assets/band_logo/revue_starlight.png") : @image-url("../../../assets/icons/bandori.png");
+                            width: 28px;
+                            height: 32px;
+                            image-fit: contain;
+                            colorize: root.revue ? Colors.accent : transparent;
                             accessible-role: button;
                             accessible-label: root.revue ? "BanG Dream!" : "Revue Starlight";
                             accessible-action-default => { root.switch-collection(); }
-                            Image {
-                                source: root.revue ? @image-url("../../../assets/band_logo/revue_starlight.png") : @image-url("../../../assets/icons/bandori.png");
-                                x: 1px;
-                                y: 2px;
-                                width: 28px;
-                                height: 29px;
-                                colorize: root.revue ? Colors.accent : transparent;
-                                image-fit: contain;
-                            }
-
-                            Heading {
-                                x: 36px;
-                                width: parent.width - 56px;
-                                height: parent.height;
-                                font-size: 14px;
-                                text: root.revue ? "Revue Starlight" : "BanG Dream!";
-                            }
-
-                            Image {
-                                x: parent.width - 22px;
-                                y: 8px;
-                                width: 17px;
-                                height: 17px;
-                                source: @image-url("icons/switch.svg");
-                                colorize: Colors.accent;
-                            }
-
                             brand-focus := FocusScope {
                                 key-pressed(event) => {
                                     if event.text == " " || event.text == "\n" { root.switch-collection(); return accept; }
@@ -244,10 +218,15 @@ export component SettingsWindow inherits Window {
                                 }
                             }
 
-                            brand-touch := TouchArea {
+                            TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { brand-focus.focus(); root.switch-collection(); }
                             }
+                        }
+
+                        Heading {
+                            text: root.t.nav-heading;
+                            horizontal-stretch: 1;
                         }
                     }
 
