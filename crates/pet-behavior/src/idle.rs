@@ -192,15 +192,7 @@ impl IdlePlanner {
                 break;
             }
         }
-        let motion = motion.or_else(|| {
-            ctx.motion_names
-                .iter()
-                .find(|name| {
-                    let lower = name.to_ascii_lowercase();
-                    !lower.starts_with("sys-") && !lower.starts_with("idle")
-                })
-                .cloned()
-        });
+        let motion = motion.or_else(|| pet_input::matching::random_non_idle(ctx.motion_names, rng));
         motion.as_ref()?;
         self.last_ambient_at = ctx.now;
         Some(AmbientPlan {

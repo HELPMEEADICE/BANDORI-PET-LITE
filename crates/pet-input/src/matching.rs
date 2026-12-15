@@ -225,6 +225,11 @@ pub fn choose_auto_motion(
     if motion_names.is_empty() {
         return String::new();
     }
+    // Re LIVE shares only a few Bandori tags (often just Surprised1).
+    // Use its full gesture pool for automatic clicks and the radial menu.
+    if char_name.starts_with("rs_") {
+        return random_non_idle(motion_names, rng).unwrap_or_default();
+    }
     let (first, second) = auto_buckets(region);
     for bucket in [first, second] {
         let mut available: Vec<String> = bucket
@@ -238,18 +243,21 @@ pub fn choose_auto_motion(
             return rng.pick(&available).cloned().unwrap_or_default();
         }
     }
-    let non_idle: Vec<String> = motion_names
+    random_non_idle(motion_names, rng)
+        .or_else(|| rng.pick(motion_names).cloned())
+        .unwrap_or_default()
+}
+
+/// Picks a playable gesture without preferring the first manifest entry.
+pub fn random_non_idle(motion_names: &[String], rng: &mut Rng) -> Option<String> {
+    let non_idle: Vec<_> = motion_names
         .iter()
         .filter(|name| {
             let lower = name.to_ascii_lowercase();
             !lower.starts_with("idle") && !lower.starts_with("sys-")
         })
-        .cloned()
         .collect();
-    if let Some(name) = rng.pick(&non_idle) {
-        return name.clone();
-    }
-    rng.pick(motion_names).cloned().unwrap_or_default()
+    rng.pick(&non_idle).copied().cloned()
 }
 
 /// Resolves a stored click action into the concrete motion/expression to play.
@@ -428,6 +436,18 @@ mod tests {
         assert_eq!(expression_candidates("nf_left"), vec!["smile", "idle"]);
         assert_eq!(expression_candidates("kandou"), vec!["surprised", "kime"]);
         assert!(expression_candidates("banana").is_empty());
+    }
+
+    #[test]
+    fn revue_auto_uses_more_than_the_single_matching_tag() {
+        let motions = names(&["Surprised1", "Happy2", "Greet1", "idle01", "sys-test"]);
+        let mut rng = Rng::seeded(9);
+        for region in CLICK_REGIONS {
+            let picked: std::collections::HashSet<_> = (0..64)
+                .map(|_| choose_auto_motion(region, &motions, "rs_101", &mut rng))
+                .collect();
+            assert_eq!(picked, motions[..3].iter().cloned().collect());
+        }
     }
 
     #[test]

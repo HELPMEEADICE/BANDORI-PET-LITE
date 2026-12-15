@@ -205,7 +205,12 @@ fn revue_face_and_one_shot_motion() {
         assert!(model.update(0.1));
     }
     assert!(model.is_motion_finished());
-    assert!(model.play_motion("Normal1"));
+    for group in ["Surprised1", "Happy1", "Greet1", "Normal1"] {
+        if model.info().motion_groups.iter().any(|name| name == group) {
+            assert!(model.play_motion(group), "{group}");
+            assert!(model.update(0.1));
+        }
+    }
     let pet_live2d::ModelHandle::Moc3(model) = &mut model else {
         unreachable!()
     };
